@@ -24,7 +24,7 @@ enum jrnl_comp_fp_epoch_phase {
 	FP_E_FLUSH, FP_E_COMMIT, FP_E_COMMIT_DFLUSH, FP_E_COMMIT_JFLUSH,
 	FP_E_FINISHED, FP_E_DURABLE, FP_E_RETIRED_ERROR,
 };
-enum jrnl_comp_fp_log_phase { FP_L_SUBMIT = 1, FP_L_DONE };
+enum jrnl_comp_fp_log_phase { FP_L_SUBMIT = 1, FP_L_DONE, FP_L_FROZEN };
 enum jrnl_comp_fp_log_source {
 	FP_S_FROZEN_PRIOR = 1, FP_S_EAGER_COPY, FP_S_LIVE, FP_S_ESCAPE_COPY,
 };
@@ -32,7 +32,7 @@ enum jrnl_comp_fp_owner_role { FP_ROLE_HANDLE = 1, FP_ROLE_DIRTY, FP_ROLE_ITABLE
 
 struct jrnl_comp_fp_join_obs {
 	bool observed;
-	u64 begin_ns;	/* call entry; the event fires after any waits */
+	u64 begin_ns;	/* first observation under b_state_lock (decision point) */
 	unsigned int owner_tid, owner_state, owner_tstate;
 	unsigned int lazy_copies, io_waits, slot_waits;
 };
@@ -70,14 +70,11 @@ static inline bool jrnl_comp_fp_join_on(struct buffer_head *bh)
 	return trace_jrnl_comp_fp_join_enabled() && jrnl_comp_fp_sampled(bh->b_blocknr);
 }
 
-static inline void jrnl_comp_fp_join_begin(struct jrnl_comp_fp_join_obs *obs)
-{
-	obs->begin_ns = ktime_get_ns();
-}
-
 /*
- * Record the newest other owner of any version slot. Caller holds
- * jh->b_state_lock; the owner's t_state is read racily (diagnostic only).
+ * Record the newest other owner of any version slot and the decision time:
+ * the first pass under b_state_lock, after any buffer-lock wait, is where the
+ * copy/wait decision is made. Caller holds jh->b_state_lock; the owner's
+ * t_state is read racily (diagnostic only).
  */
 static inline void jrnl_comp_fp_join_observe(struct jrnl_comp_fp_join_obs *obs,
 	struct jrnl_comp_journal_head *jh, jrnl_comp_transaction_t *self)
@@ -88,6 +85,7 @@ static inline void jrnl_comp_fp_join_observe(struct jrnl_comp_fp_join_obs *obs,
 	if (obs->observed)
 		return;
 	obs->observed = true;
+	obs->begin_ns = ktime_get_ns();
 	for (v = 0; v < JRNL_COMP_CJFS_MAX_VERSIONS; v++) {
 		struct b_jh_entry *e = jh->b_jh_entry[v];
 
@@ -149,6 +147,8 @@ static inline void jrnl_comp_fp_epoch(jrnl_comp_journal_t *journal, unsigned int
 }
 
 /*
+ * FP_L_FROZEN marks the commit copying the version (eager or escape) under
+ * b_state_lock, which ends the window in which a join would copy it;
  * FP_L_SUBMIT marks the version's journal I/O bit being set (end of the lazy
  * copy window); FP_L_DONE marks journal write completion for that version.
  */
@@ -161,7 +161,6 @@ static inline void jrnl_comp_fp_logbuf(dev_t dev, unsigned int tid, u64 block,
 #else
 static inline void jrnl_comp_fp_handle(jrnl_comp_handle_t *handle, unsigned int phase) {}
 static inline bool jrnl_comp_fp_join_on(struct buffer_head *bh) { return false; }
-static inline void jrnl_comp_fp_join_begin(struct jrnl_comp_fp_join_obs *obs) {}
 static inline void jrnl_comp_fp_join_observe(struct jrnl_comp_fp_join_obs *obs,
 	struct jrnl_comp_journal_head *jh, jrnl_comp_transaction_t *self) {}
 static inline void jrnl_comp_fp_join(jrnl_comp_handle_t *handle, struct buffer_head *bh,

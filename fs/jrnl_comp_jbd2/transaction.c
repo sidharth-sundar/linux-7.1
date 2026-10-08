@@ -1081,8 +1081,6 @@ do_get_write_access(jrnl_comp_handle_t *handle, struct jrnl_comp_journal_head *j
 	bool fp_on = jrnl_comp_fp_join_on(bh);
 	unsigned int fp_result = FP_R_ALREADY;
 
-	if (fp_on)
-		jrnl_comp_fp_join_begin(&fp_obs);
 retry:
 	ji_wait(journal, transaction->t_tid, JI_BUFFER_LOCK, bh,
 		lock_buffer(bh));

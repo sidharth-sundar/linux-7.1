@@ -548,6 +548,8 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 
 		jh_in->b_jh_entry[ver_tid]->b_frozen_data = tmp;
 		fp_source = do_escape ? FP_S_ESCAPE_COPY : FP_S_EAGER_COPY;
+		jrnl_comp_fp_logbuf(journal->j_fs_dev->bd_dev, transaction->t_tid,
+				    bh_in->b_blocknr, FP_L_FROZEN, fp_source, 0);
 		ji_wait(journal, transaction->t_tid, JI_LOG_COPY, bh_in,
 			memcpy_from_folio(tmp, new_folio, new_offset, bh_in->b_size));
 		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, transaction->t_tid,
