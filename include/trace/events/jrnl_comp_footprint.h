@@ -45,9 +45,9 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		 unsigned int kind, unsigned int result, unsigned int owner_tid,
 		 unsigned int owner_state, unsigned int owner_tstate,
 		 unsigned int lazy_copies, unsigned int io_waits,
-		 unsigned int slot_waits),
+		 unsigned int slot_waits, u64 elapsed_ns),
 	TP_ARGS(dev, tid, handle, block, kind, result, owner_tid, owner_state,
-		owner_tstate, lazy_copies, io_waits, slot_waits),
+		owner_tstate, lazy_copies, io_waits, slot_waits, elapsed_ns),
 	TP_STRUCT__entry(
 		__field(dev_t, dev)
 		__field(unsigned int, tid)
@@ -61,6 +61,7 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		__field(unsigned int, lazy_copies)
 		__field(unsigned int, io_waits)
 		__field(unsigned int, slot_waits)
+		__field(u64, elapsed_ns)
 	),
 	TP_fast_assign(
 		__entry->dev = dev;
@@ -75,14 +76,16 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		__entry->lazy_copies = lazy_copies;
 		__entry->io_waits = io_waits;
 		__entry->slot_waits = slot_waits;
+		__entry->elapsed_ns = elapsed_ns;
 	),
 	TP_printk("dev=%u:%u tid=%u handle=%lx block=%llu kind=%u result=%u "
 		  "owner_tid=%u owner_state=%u owner_tstate=%u lazy=%u io_wait=%u "
-		  "slot_wait=%u",
+		  "slot_wait=%u elapsed_ns=%llu",
 		MAJOR(__entry->dev), MINOR(__entry->dev), __entry->tid,
 		__entry->handle, __entry->block, __entry->kind, __entry->result,
 		__entry->owner_tid, __entry->owner_state, __entry->owner_tstate,
-		__entry->lazy_copies, __entry->io_waits, __entry->slot_waits)
+		__entry->lazy_copies, __entry->io_waits, __entry->slot_waits,
+		__entry->elapsed_ns)
 );
 
 TRACE_EVENT(jrnl_comp_fp_dirty,

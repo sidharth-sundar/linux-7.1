@@ -32,6 +32,7 @@ enum jrnl_comp_fp_owner_role { FP_ROLE_HANDLE = 1, FP_ROLE_DIRTY, FP_ROLE_ITABLE
 
 struct jrnl_comp_fp_join_obs {
 	bool observed;
+	u64 begin_ns;	/* call entry; the event fires after any waits */
 	unsigned int owner_tid, owner_state, owner_tstate;
 	unsigned int lazy_copies, io_waits, slot_waits;
 };
@@ -67,6 +68,11 @@ static inline void jrnl_comp_fp_handle(jrnl_comp_handle_t *handle, unsigned int 
 static inline bool jrnl_comp_fp_join_on(struct buffer_head *bh)
 {
 	return trace_jrnl_comp_fp_join_enabled() && jrnl_comp_fp_sampled(bh->b_blocknr);
+}
+
+static inline void jrnl_comp_fp_join_begin(struct jrnl_comp_fp_join_obs *obs)
+{
+	obs->begin_ns = ktime_get_ns();
 }
 
 /*
@@ -114,7 +120,8 @@ static inline void jrnl_comp_fp_join(jrnl_comp_handle_t *handle, struct buffer_h
 	trace_jrnl_comp_fp_join(jrnl_comp_fp_dev(t->t_journal), t->t_tid,
 		(unsigned long)handle, bh->b_blocknr, kind, result, obs->owner_tid,
 		obs->owner_state, obs->owner_tstate, obs->lazy_copies,
-		obs->io_waits, obs->slot_waits);
+		obs->io_waits, obs->slot_waits,
+		obs->begin_ns ? ktime_get_ns() - obs->begin_ns : 0);
 }
 
 static inline void jrnl_comp_fp_dirty(jrnl_comp_handle_t *handle, struct buffer_head *bh,
@@ -156,6 +163,7 @@ static inline void jrnl_comp_fp_logbuf(dev_t dev, unsigned int tid, u64 block,
 #else
 static inline void jrnl_comp_fp_handle(jrnl_comp_handle_t *handle, unsigned int phase) {}
 static inline bool jrnl_comp_fp_join_on(struct buffer_head *bh) { return false; }
+static inline void jrnl_comp_fp_join_begin(struct jrnl_comp_fp_join_obs *obs) {}
 static inline void jrnl_comp_fp_join_observe(struct jrnl_comp_fp_join_obs *obs,
 	struct jrnl_comp_journal_head *jh, jrnl_comp_transaction_t *self) {}
 static inline void jrnl_comp_fp_join(jrnl_comp_handle_t *handle, struct buffer_head *bh,
