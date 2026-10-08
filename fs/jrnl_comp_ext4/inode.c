@@ -5697,6 +5697,9 @@ static int jrnl_comp_ext4_do_update_inode(jrnl_comp_handle_t *handle,
 					      bh->b_data);
 
 	BUFFER_TRACE(bh, "call jrnl_comp_ext4_handle_dirty_metadata");
+	if (jrnl_comp_ext4_handle_valid(handle))
+		jrnl_comp_fp_owner(handle, sb->s_dev, bh->b_blocknr, inode->i_ino,
+				   FP_ROLE_ITABLE);
 	/* Lazytime may update neighboring inodes, and a block synthesized in
 	 * memory has zeroed free slots that disk may not; log the whole block
 	 * then. Otherwise include this entire inode (including both checksum

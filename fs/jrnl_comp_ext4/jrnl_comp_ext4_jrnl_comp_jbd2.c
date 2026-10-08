@@ -95,6 +95,7 @@ jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode,
 				  int revoke_creds)
 {
 	jrnl_comp_journal_t *journal;
+	jrnl_comp_handle_t *handle;
 	int err;
 	if (inode)
 		trace_jrnl_comp_ext4_journal_start_inode(inode, blocks, rsv_blocks,
@@ -111,8 +112,11 @@ jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode,
 	journal = JRNL_COMP_EXT4_SB(sb)->s_journal;
 	if (!journal || (JRNL_COMP_EXT4_SB(sb)->s_mount_state & JRNL_COMP_EXT4_FC_REPLAY))
 		return jrnl_comp_ext4_get_nojournal();
-	return jrnl_comp_jbd2__journal_start(journal, blocks, rsv_blocks, revoke_creds,
-				   GFP_NOFS, type, line);
+	handle = jrnl_comp_jbd2__journal_start(journal, blocks, rsv_blocks, revoke_creds,
+				     GFP_NOFS, type, line);
+	if (inode && !IS_ERR(handle))
+		jrnl_comp_fp_owner(handle, sb->s_dev, 0, inode->i_ino, FP_ROLE_HANDLE);
+	return handle;
 }
 
 int __jrnl_comp_ext4_journal_stop(const char *where, unsigned int line, jrnl_comp_handle_t *handle)
@@ -363,6 +367,9 @@ int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int
 	set_buffer_prio(bh);
 	set_buffer_uptodate(bh);
 	if (jrnl_comp_ext4_handle_valid(handle)) {
+		if (inode)
+			jrnl_comp_fp_owner(handle, inode->i_sb->s_dev, bh->b_blocknr,
+					   inode->i_ino, FP_ROLE_DIRTY);
 		err = jrnl_comp_jbd2_journal_dirty_metadata_range(handle, bh, offset, length);
 		/* Errors can only happen due to aborted journal or a nasty bug */
 		if (!is_handle_aborted(handle) && WARN_ON_ONCE(err)) {

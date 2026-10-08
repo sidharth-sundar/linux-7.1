@@ -21,6 +21,7 @@
 #include "interval_diag.h"
 #include "subblock_format.h"
 #include <trace/events/jrnl_comp_cjfs.h>
+#include <linux/jrnl_comp_jbd2_footprint.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
 #include <linux/timer.h>
@@ -96,6 +97,8 @@ static void jrnl_comp_jbd2_get_transaction(jrnl_comp_journal_t *journal,
 	transaction->t_subblock_granularity = journal->j_subblock_granularity;
 	transaction->t_jrnl_comp_cjfs_window_us = journal->j_jrnl_comp_cjfs_window_us;
 	transaction->t_jrnl_comp_cjfs_generation = journal->j_jrnl_comp_cjfs_generation;
+	jrnl_comp_fp_epoch(journal, transaction->t_tid, FP_E_CREATE,
+			   transaction->t_jrnl_comp_cjfs_generation);
 	transaction->t_expires = jiffies + journal->j_commit_interval;
 	transaction->t_crc32_sum = ~0;
 	atomic_set(&transaction->t_updates, 0);
@@ -463,6 +466,7 @@ repeat:
 		  handle, blocks,
 		  atomic_read(&transaction->t_outstanding_credits),
 		  jrnl_comp_jbd2_log_space_left(journal));
+	jrnl_comp_fp_handle(handle, FP_H_START);
 	read_unlock(&journal->j_state_lock);
 	jrnl_comp_journal_set_current_handle(handle);
 
@@ -1073,12 +1077,17 @@ do_get_write_access(jrnl_comp_handle_t *handle, struct jrnl_comp_journal_head *j
 	char *frozen = NULL;
 	int version = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(transaction);
 	int v, error = 0;
+	struct jrnl_comp_fp_join_obs fp_obs = {};
+	bool fp_on = jrnl_comp_fp_join_on(bh);
+	unsigned int fp_result = FP_R_ALREADY;
 
 retry:
 	ji_wait(journal, transaction->t_tid, JI_BUFFER_LOCK, bh,
 		lock_buffer(bh));
 	spin_lock(&jh->b_state_lock);
 	entry = jh->b_jh_entry[version];
+	if (fp_on)
+		jrnl_comp_fp_join_observe(&fp_obs, jh, transaction);
 	if (is_handle_aborted(handle)) {
 		error = -EROFS;
 		goto unlock;
@@ -1100,6 +1109,7 @@ retry:
 			is_journal_aborted(journal)));
 		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, transaction->t_tid,
 			transaction->t_jrnl_comp_cjfs_generation, "slot_wait_ns", ktime_get_ns() - begin);
+		fp_obs.slot_waits++;
 		goto retry;
 	}
 
@@ -1124,6 +1134,7 @@ retry:
 				trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev,
 					transaction->t_tid, transaction->t_jrnl_comp_cjfs_generation,
 					"direct_io_wait_ns", ktime_get_ns() - begin);
+				fp_obs.io_waits++;
 				goto retry;
 			}
 			/* The completed journal write no longer reads this buffer. */
@@ -1144,6 +1155,7 @@ retry:
 				jrnl_comp_jbd2_freeze_jh_data(jh, v));
 		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, transaction->t_tid,
 			transaction->t_jrnl_comp_cjfs_generation, "lazy_copy", bh->b_size);
+		fp_obs.lazy_copies++;
 	}
 
 	entry->b_modified = 0;
@@ -1157,8 +1169,10 @@ retry:
 	smp_wmb();
 	if (!entry->b_transaction) {
 		__jrnl_comp_jbd2_journal_file_buffer(jh, transaction, BJ_Reserved);
+		fp_result = FP_R_NEW;
 	} else {
 		WRITE_ONCE(entry->b_next_transaction, transaction);
+		fp_result = FP_R_PENDING;
 		jh->b_ver_count++;
 		atomic_inc(&transaction->t_conflict_count);
 		atomic_inc(&transaction->t_pconflict_count);
@@ -1169,6 +1183,9 @@ retry:
 unlock:
 	spin_unlock(&jh->b_state_lock);
 	unlock_buffer(bh);
+	if (fp_on)
+		jrnl_comp_fp_join(handle, bh, force_copy ? FP_J_UNDO : FP_J_WRITE,
+				  error ? FP_R_ERROR : fp_result, &fp_obs);
 	if (!error)
 		jrnl_comp_jbd2_journal_cancel_revoke(handle, jh);
 	if (frozen)
@@ -1334,6 +1351,8 @@ int jrnl_comp_jbd2_journal_get_create_access(jrnl_comp_handle_t *handle, struct 
 	jrnl_comp_journal_t *journal;
 	struct jrnl_comp_journal_head *jh = jrnl_comp_jbd2_journal_add_journal_head(bh);
 	int err;
+	struct jrnl_comp_fp_join_obs fp_obs = {};
+	unsigned int fp_result = FP_R_ALREADY;
 	/* JRNL_COMP_CJFS */
 	int ver_tid = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(transaction);
 	jrnl_comp_jbd2_wv_invalidate(handle->h_transaction->t_journal,
@@ -1398,8 +1417,11 @@ int jrnl_comp_jbd2_journal_get_create_access(jrnl_comp_handle_t *handle, struct 
 	jh->b_jh_entry[ver_tid]->b_subblock_tid = transaction->t_tid;
 	jh->b_jh_entry[ver_tid]->b_subblock_dirty = ~0ULL;
 
+	if (jrnl_comp_fp_join_on(bh))
+		jrnl_comp_fp_join_observe(&fp_obs, jh, transaction);
 	/* JRNL_COMP_CJFS */
 	if (jh->b_jh_entry[ver_tid]->b_transaction == NULL) {
+		fp_result = FP_R_NEW;
 		/*
 		 * Previous jrnl_comp_jbd2_journal_forget() could have left the buffer
 		 * with jbddirty bit set because it was being committed. When
@@ -1421,6 +1443,7 @@ int jrnl_comp_jbd2_journal_get_create_access(jrnl_comp_handle_t *handle, struct 
 		jh->b_jh_entry[ver_tid]->b_modified = 0;
 
 		JBUFFER_TRACE(jh, "set next transaction");
+		fp_result = FP_R_PENDING;
 		spin_lock(&journal->j_list_lock);
 		jh->b_jh_entry[ver_tid]->b_next_transaction = transaction;
 		atomic_inc(&jh->b_jh_entry[ver_tid]->b_next_transaction->t_conflict_count);
@@ -1437,6 +1460,8 @@ int jrnl_comp_jbd2_journal_get_create_access(jrnl_comp_handle_t *handle, struct 
 	 * and the reallocating as data - this would cause a second revoke,
 	 * which hits an assertion error.
 	 */
+	if (jrnl_comp_fp_join_on(bh))
+		jrnl_comp_fp_join(handle, bh, FP_J_CREATE, fp_result, &fp_obs);
 	JBUFFER_TRACE(jh, "cancelling revoke");
 	jrnl_comp_jbd2_journal_cancel_revoke(handle, jh);
 out:
@@ -1657,6 +1682,7 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 		return -EINVAL;
 	if (!buffer_jbd(bh))
 		return -EUCLEAN;
+	jrnl_comp_fp_dirty(handle, bh, offset, length);
 
 	/*
 	 * We don't grab jh reference here since the buffer must be part
@@ -2154,6 +2180,7 @@ int jrnl_comp_jbd2_journal_stop(jrnl_comp_handle_t *handle)
 				handle->h_sync, handle->h_requested_credits,
 				(handle->h_requested_credits -
 				 handle->h_total_credits));
+	jrnl_comp_fp_handle(handle, FP_H_STOP);
 
 	/*
 	 * Implement synchronous transaction batching.  If the handle

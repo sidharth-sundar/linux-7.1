@@ -31,6 +31,10 @@ struct buffer_head;
 struct jrnl_comp_io_context {
 	struct buffer_head *source;
 	struct b_jh_entry *entry;
+#ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
+	/* Owning transaction ID, for the footprint completion event. */
+	unsigned int fp_tid;
+#endif
 };
 
 struct jrnl_comp_journal_head {

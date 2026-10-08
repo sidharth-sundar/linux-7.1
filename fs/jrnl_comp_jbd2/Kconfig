@@ -43,3 +43,17 @@ config JRNL_COMP_JBD2_INTERVAL_DIAG
 	  may be nested and must not be summed without interval-union accounting.
 	  Intended for controlled experiments, not a stable userspace ABI.
 	  If unsure, say N.
+
+config JRNL_COMP_JBD2_FOOTPRINT
+	bool "JRNL_COMP_JBD2 footprint (conflict-graph write stream) tracepoints"
+	depends on JRNL_COMP_JBD2 && TRACING
+	default n
+	help
+	  Tracepoints recording which metadata buffers each handle joins and
+	  dirties (with byte ranges and the state of any older owner), the
+	  epoch lifecycle, and per-buffer journal write submission/completion.
+	  Input for the offline footprint simulator. Buffer events are sampled
+	  by block-number hash (module parameter footprint_sample_shift).
+	  Tracepoints are disabled by default at runtime. Intended for
+	  controlled experiments, not a stable userspace ABI.
+	  If unsure, say N.

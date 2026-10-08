@@ -14,6 +14,7 @@
 
 #include <linux/fs.h>
 #include <linux/jrnl_comp_jbd2.h>
+#include <linux/jrnl_comp_jbd2_footprint.h>
 #include "jrnl_comp_ext4.h"
 
 #define JRNL_COMP_EXT4_JOURNAL(inode)	(JRNL_COMP_EXT4_SB((inode)->i_sb)->s_journal)

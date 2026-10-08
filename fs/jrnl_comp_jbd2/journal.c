@@ -26,6 +26,7 @@
 #include <linux/jrnl_comp_jbd2.h>
 #include "interval_diag.h"
 #include <trace/events/jrnl_comp_cjfs.h>
+#include <linux/jrnl_comp_jbd2_footprint.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
 #include <linux/init.h>
@@ -481,6 +482,7 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 	jrnl_comp_journal_t *journal = transaction->t_journal;
 	/* JRNL_COMP_CJFS */
 	jrnl_comp_tid_t ver_tid = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(transaction);
+	unsigned int fp_source = FP_S_FROZEN_PRIOR;
 
 	/*
 	 * The buffer really shouldn't be locked: only the current committing
@@ -530,8 +532,10 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 		/*
 		 * Do we need to do a data copy?
 		 */
-		if (!do_escape && !transaction->t_jrnl_comp_cjfs_eager)
+		if (!do_escape && !transaction->t_jrnl_comp_cjfs_eager) {
+			fp_source = FP_S_LIVE;
 			goto escape_done;
+		}
 
 		spin_unlock(&jh_in->b_state_lock);
 		ji_wait(journal, transaction->t_tid, JI_COPY_ALLOC, bh_in,
@@ -543,6 +547,7 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 		}
 
 		jh_in->b_jh_entry[ver_tid]->b_frozen_data = tmp;
+		fp_source = do_escape ? FP_S_ESCAPE_COPY : FP_S_EAGER_COPY;
 		ji_wait(journal, transaction->t_tid, JI_LOG_COPY, bh_in,
 			memcpy_from_folio(tmp, new_folio, new_offset, bh_in->b_size));
 		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, transaction->t_tid,
@@ -573,6 +578,11 @@ escape_done:
 	new_bh->b_private = io;
 	J_ASSERT_BH(new_bh, !test_bit(0, &io->entry->b_io_state));
 	set_bit(0, &io->entry->b_io_state);
+#ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
+	io->fp_tid = transaction->t_tid;
+#endif
+	jrnl_comp_fp_logbuf(journal->j_fs_dev->bd_dev, transaction->t_tid,
+			    bh_in->b_blocknr, FP_L_SUBMIT, fp_source, 0);
 	set_buffer_mapped(new_bh);
 	set_buffer_dirty(new_bh);
 
@@ -621,6 +631,7 @@ static int __jrnl_comp_jbd2_log_start_commit(jrnl_comp_journal_t *journal, jrnl_
 		 */
 
 		journal->j_commit_request = target;
+		jrnl_comp_fp_epoch(journal, target, FP_E_REQUEST, 0);
 		jrnl_comp_jbd2_debug(1, "JRNL_COMP_JBD2: requesting commit %u/%u\n",
 			  journal->j_commit_request,
 			  journal->j_commit_sequence);
