@@ -317,7 +317,10 @@ static int journal_submit_commit_record(journal_t *journal,
 		 * ordinary block devices (or recorded crash replay). The commit
 		 * must not become durable before its descriptor/data blocks, even
 		 * if power fails before the flush thread's later device flush.
-		 * Keep standard JBD2 preflush/FUA protection on that boundary.
+		 * As in stock JBD2, the preflush only covers writes that have
+		 * completed, so callers must wait for completion of every log
+		 * block before submitting the commit record; dispatch is not
+		 * enough.
 		 */
 		write_flags |= REQ_ORDERED | REQ_BARRIER | REQ_PREFLUSH | REQ_FUA;
 
@@ -1996,11 +1999,14 @@ start_journal_io:
 	blk_finish_plug(&plug);
 
 	/*
-	 * Here, we wait for the completion of dispatch. Because we don't have
-	 * an order-preserving block layer yet, I commented this code out now.
-	 * If the order-preserving block layer is implemented, We can
-	 * uncomment this code.
-	 * - 2022. 8. 26. Joontaek Oh.
+	 * CJFS originally waited only for dispatch here, relying on an
+	 * order-preserving block layer to keep the commit record behind the
+	 * log blocks. Ordinary devices give no such guarantee: dispatch means
+	 * the request reached the driver, and REQ_PREFLUSH on the commit
+	 * record only makes already-completed writes durable. Wait for
+	 * completion, as stock JBD2 does, so the commit record cannot become
+	 * durable before this transaction's descriptors, packed containers or
+	 * metadata images. Never commit a transaction whose log write failed.
 	 */
 
 	while (!list_empty(&t_io_bufs)) {
@@ -2008,7 +2014,9 @@ start_journal_io:
 						    struct buffer_head,
 						    b_assoc_buffers);
 		ji_wait(journal, commit_transaction->t_tid, JI_DISPATCH, bh,
-			wait_on_buffer_dispatch(bh));
+			wait_on_buffer(bh));
+		if (unlikely(!buffer_uptodate(bh)))
+			jbd2_journal_abort(journal, -EIO);
 
 		jbd2_unfile_log_bh(bh);
 		jbd2_file_log_bh(&commit_transaction->t_io_bufs, bh);
@@ -2019,7 +2027,9 @@ start_journal_io:
 						    struct buffer_head,
 						    b_assoc_buffers);
 		ji_wait(journal, commit_transaction->t_tid, JI_DISPATCH, bh,
-			wait_on_buffer_dispatch(bh));
+			wait_on_buffer(bh));
+		if (unlikely(!buffer_uptodate(bh)))
+			jbd2_journal_abort(journal, -EIO);
 		jbd2_unfile_log_bh(bh);
 		jbd2_file_log_bh(&commit_transaction->t_log_bufs, bh);
 	}
