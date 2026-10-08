@@ -118,9 +118,7 @@ static inline void jrnl_comp_fp_join(jrnl_comp_handle_t *handle, struct buffer_h
 	jrnl_comp_transaction_t *t = handle->h_transaction;
 
 	trace_jrnl_comp_fp_join(jrnl_comp_fp_dev(t->t_journal), t->t_tid,
-		(unsigned long)handle, bh->b_blocknr, kind, result, obs->owner_tid,
-		obs->owner_state, obs->owner_tstate, obs->lazy_copies,
-		obs->io_waits, obs->slot_waits,
+		(unsigned long)handle, bh->b_blocknr, kind, result, obs,
 		obs->begin_ns ? ktime_get_ns() - obs->begin_ns : 0);
 }
 

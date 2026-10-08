@@ -11,6 +11,9 @@
 #define _TRACE_JRNL_COMP_FOOTPRINT_H
 #include <linux/tracepoint.h>
 
+/* Defined in <linux/jrnl_comp_jbd2_footprint.h> before this header is included. */
+struct jrnl_comp_fp_join_obs;
+
 TRACE_EVENT(jrnl_comp_fp_handle,
 	TP_PROTO(dev_t dev, unsigned int tid, unsigned long handle,
 		 unsigned int phase, unsigned int type, unsigned int line,
@@ -41,13 +44,11 @@ TRACE_EVENT(jrnl_comp_fp_handle,
 );
 
 TRACE_EVENT(jrnl_comp_fp_join,
+	/* Tracepoints take at most 12 arguments; observations come by pointer. */
 	TP_PROTO(dev_t dev, unsigned int tid, unsigned long handle, u64 block,
-		 unsigned int kind, unsigned int result, unsigned int owner_tid,
-		 unsigned int owner_state, unsigned int owner_tstate,
-		 unsigned int lazy_copies, unsigned int io_waits,
-		 unsigned int slot_waits, u64 elapsed_ns),
-	TP_ARGS(dev, tid, handle, block, kind, result, owner_tid, owner_state,
-		owner_tstate, lazy_copies, io_waits, slot_waits, elapsed_ns),
+		 unsigned int kind, unsigned int result,
+		 const struct jrnl_comp_fp_join_obs *obs, u64 elapsed_ns),
+	TP_ARGS(dev, tid, handle, block, kind, result, obs, elapsed_ns),
 	TP_STRUCT__entry(
 		__field(dev_t, dev)
 		__field(unsigned int, tid)
@@ -70,12 +71,12 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		__entry->block = block;
 		__entry->kind = kind;
 		__entry->result = result;
-		__entry->owner_tid = owner_tid;
-		__entry->owner_state = owner_state;
-		__entry->owner_tstate = owner_tstate;
-		__entry->lazy_copies = lazy_copies;
-		__entry->io_waits = io_waits;
-		__entry->slot_waits = slot_waits;
+		__entry->owner_tid = obs->owner_tid;
+		__entry->owner_state = obs->owner_state;
+		__entry->owner_tstate = obs->owner_tstate;
+		__entry->lazy_copies = obs->lazy_copies;
+		__entry->io_waits = obs->io_waits;
+		__entry->slot_waits = obs->slot_waits;
 		__entry->elapsed_ns = elapsed_ns;
 	),
 	TP_printk("dev=%u:%u tid=%u handle=%lx block=%llu kind=%u result=%u "
