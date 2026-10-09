@@ -35,6 +35,9 @@ struct jrnl_comp_fp_join_obs {
 	u64 begin_ns;	/* first observation under b_state_lock (decision point) */
 	unsigned int owner_tid, owner_state, owner_tstate;
 	unsigned int lazy_copies, io_waits, slot_waits;
+	/* Time spent allocating a frozen buffer with locks dropped; the copy is
+	 * decided on the retry after it, so commit freeze/submit can win the race. */
+	u64 alloc_ns;
 };
 
 #ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT

@@ -63,6 +63,7 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		__field(unsigned int, io_waits)
 		__field(unsigned int, slot_waits)
 		__field(u64, elapsed_ns)
+		__field(u64, alloc_ns)
 	),
 	TP_fast_assign(
 		__entry->dev = dev;
@@ -78,15 +79,16 @@ TRACE_EVENT(jrnl_comp_fp_join,
 		__entry->io_waits = obs->io_waits;
 		__entry->slot_waits = obs->slot_waits;
 		__entry->elapsed_ns = elapsed_ns;
+		__entry->alloc_ns = obs->alloc_ns;
 	),
 	TP_printk("dev=%u:%u tid=%u handle=%lx block=%llu kind=%u result=%u "
 		  "owner_tid=%u owner_state=%u owner_tstate=%u lazy=%u io_wait=%u "
-		  "slot_wait=%u elapsed_ns=%llu",
+		  "slot_wait=%u elapsed_ns=%llu alloc_ns=%llu",
 		MAJOR(__entry->dev), MINOR(__entry->dev), __entry->tid,
 		__entry->handle, __entry->block, __entry->kind, __entry->result,
 		__entry->owner_tid, __entry->owner_state, __entry->owner_tstate,
 		__entry->lazy_copies, __entry->io_waits, __entry->slot_waits,
-		__entry->elapsed_ns)
+		__entry->elapsed_ns, __entry->alloc_ns)
 );
 
 TRACE_EVENT(jrnl_comp_fp_dirty,

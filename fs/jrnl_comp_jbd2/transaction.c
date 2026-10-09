@@ -1143,10 +1143,14 @@ retry:
 		if (old->b_jlist != BJ_Metadata && !force_copy)
 			continue;
 		if (!frozen) {
+			u64 fp_alloc = fp_on ? ktime_get_ns() : 0;
+
 			spin_unlock(&jh->b_state_lock);
 			unlock_buffer(bh);
 			ji_wait(journal, transaction->t_tid, JI_COPY_ALLOC, bh,
 				frozen = jrnl_comp_jbd2_alloc(bh->b_size, GFP_NOFS | __GFP_NOFAIL));
+			if (fp_on)
+				fp_obs.alloc_ns += ktime_get_ns() - fp_alloc;
 			goto retry;
 		}
 		old->b_frozen_data = frozen;
