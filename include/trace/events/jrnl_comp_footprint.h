@@ -162,8 +162,8 @@ TRACE_EVENT(jrnl_comp_fp_epoch,
 
 TRACE_EVENT(jrnl_comp_fp_logbuf,
 	TP_PROTO(dev_t dev, unsigned int tid, u64 block, unsigned int phase,
-		 unsigned int source, int ok),
-	TP_ARGS(dev, tid, block, phase, source, ok),
+		 unsigned int source, int ok, u64 at_ns),
+	TP_ARGS(dev, tid, block, phase, source, ok, at_ns),
 	TP_STRUCT__entry(
 		__field(dev_t, dev)
 		__field(unsigned int, tid)
@@ -171,6 +171,7 @@ TRACE_EVENT(jrnl_comp_fp_logbuf,
 		__field(unsigned int, phase)
 		__field(unsigned int, source)
 		__field(int, ok)
+		__field(u64, at_ns)
 	),
 	TP_fast_assign(
 		__entry->dev = dev;
@@ -179,10 +180,55 @@ TRACE_EVENT(jrnl_comp_fp_logbuf,
 		__entry->phase = phase;
 		__entry->source = source;
 		__entry->ok = ok;
+		__entry->at_ns = at_ns;
 	),
-	TP_printk("dev=%u:%u tid=%u block=%llu phase=%u source=%u ok=%d",
+	TP_printk("dev=%u:%u tid=%u block=%llu phase=%u source=%u ok=%d at_ns=%llu",
 		MAJOR(__entry->dev), MINOR(__entry->dev), __entry->tid,
-		__entry->block, __entry->phase, __entry->source, __entry->ok)
+		__entry->block, __entry->phase, __entry->source, __entry->ok,
+		__entry->at_ns)
+);
+
+/* One event per finished transaction: phase times (ktime ns, 0 = not seen). */
+TRACE_EVENT(jrnl_comp_fp_txn,
+	TP_PROTO(dev_t dev, unsigned int tid, const u64 *ts, unsigned int reopens),
+	TP_ARGS(dev, tid, ts, reopens),
+	TP_STRUCT__entry(
+		__field(dev_t, dev)
+		__field(unsigned int, tid)
+		__field(u64, create)
+		__field(u64, request)
+		__field(u64, locked)
+		__field(u64, switched)
+		__field(u64, reopen_last)
+		__field(u64, flush)
+		__field(u64, commit)
+		__field(u64, dflush)
+		__field(u64, jflush)
+		__field(u64, finished)
+		__field(unsigned int, reopens)
+	),
+	TP_fast_assign(
+		__entry->dev = dev;
+		__entry->tid = tid;
+		__entry->create = ts[1];
+		__entry->request = ts[2];
+		__entry->locked = ts[3];
+		__entry->switched = ts[4];
+		__entry->reopen_last = ts[5];
+		__entry->flush = ts[6];
+		__entry->commit = ts[7];
+		__entry->dflush = ts[8];
+		__entry->jflush = ts[9];
+		__entry->finished = ts[10];
+		__entry->reopens = reopens;
+	),
+	TP_printk("dev=%u:%u tid=%u create=%llu request=%llu locked=%llu switch=%llu "
+		  "reopen_last=%llu flush=%llu commit=%llu dflush=%llu jflush=%llu "
+		  "finished=%llu reopens=%u",
+		MAJOR(__entry->dev), MINOR(__entry->dev), __entry->tid,
+		__entry->create, __entry->request, __entry->locked, __entry->switched,
+		__entry->reopen_last, __entry->flush, __entry->commit, __entry->dflush,
+		__entry->jflush, __entry->finished, __entry->reopens)
 );
 #endif
 #include <trace/define_trace.h>

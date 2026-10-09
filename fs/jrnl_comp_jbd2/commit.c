@@ -43,16 +43,18 @@ static void journal_end_buffer_io_sync(struct buffer_head *bh, int uptodate)
 		set_buffer_uptodate(bh);
 	else
 		clear_buffer_uptodate(bh);
-#ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
-	if (io && io->entry && orig_bh)
-		jrnl_comp_fp_logbuf(orig_bh->b_bdev->bd_dev, io->fp_tid,
-				    orig_bh->b_blocknr, FP_L_DONE, 0, uptodate);
-#endif
 	if (io && io->entry) {
 		clear_bit_unlock(0, &io->entry->b_io_state);
 		smp_mb__after_atomic();
 		wake_up_bit(&io->entry->b_io_state, 0);
 	}
+#ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
+	/* After the bit clears: joins arriving later no longer wait. */
+	if (io && io->entry && orig_bh)
+		jrnl_comp_fp_logbuf(orig_bh->b_bdev->bd_dev, io->fp_tid,
+				    orig_bh->b_blocknr, FP_L_DONE, 0, uptodate,
+				    ktime_get_ns());
+#endif
 	if (orig_bh) {
 		clear_bit_unlock(BH_Shadow, &orig_bh->b_state);
 		smp_mb__after_atomic();
@@ -1572,7 +1574,7 @@ op_coalescing:
 	journal->j_fc_off = 0;
 	J_ASSERT(commit_transaction->t_state == T_RUNNING);
 	commit_transaction->t_state = T_LOCKED;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_LOCKED, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_LOCKED);
 
 	trace_jrnl_comp_jbd2_commit_locking(journal, commit_transaction);
 	commit_transaction->stats.run.rs_wait = commit_transaction->t_max_wait;
@@ -1589,7 +1591,7 @@ op_coalescing:
 	jrnl_comp_jbd2_journal_wait_updates(journal);
 
 	commit_transaction->t_state = T_SWITCH;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_SWITCH, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_SWITCH);
 
 	J_ASSERT (atomic_read(&commit_transaction->t_outstanding_credits) <=
 			journal->j_max_transaction_buffers);
@@ -1605,7 +1607,7 @@ op_coalescing:
 			commit_transaction->t_jrnl_comp_cjfs_generation, "conflict", 1);
 		if (jrnl_comp_cjfs_coalesce(journal, commit_transaction, &coalesce_deadline)) {
 			commit_transaction->t_state = T_RUNNING;
-			jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_REOPEN, 0);
+			jrnl_comp_fp_mark(commit_transaction, FP_E_REOPEN);
 			write_unlock(&journal->j_state_lock);
 			wake_up_all(&journal->j_wait_transaction_locked);
 			ji_wait(journal, commit_transaction->t_tid, JI_COALESCE, 0,
@@ -1711,7 +1713,7 @@ op_coalescing:
 					     commit_transaction->stats.run.rs_flushing);
 
 	commit_transaction->t_state = T_FLUSH;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_FLUSH, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_FLUSH);
 	journal->j_committing_transaction = commit_transaction;
 	journal->j_running_transaction = NULL;
 	commit_transaction->t_commit_start_time = ktime_get();
@@ -1747,7 +1749,7 @@ op_coalescing:
 	 */
 	write_lock(&journal->j_state_lock);
 	commit_transaction->t_state = T_COMMIT;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_COMMIT, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_COMMIT);
 	write_unlock(&journal->j_state_lock);
 
 	trace_jrnl_comp_jbd2_commit_logging(journal, commit_transaction);
@@ -1982,7 +1984,7 @@ start_journal_io:
 	}
 	J_ASSERT(commit_transaction->t_state == T_COMMIT);
 	commit_transaction->t_state = T_COMMIT_DFLUSH;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_COMMIT_DFLUSH, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_COMMIT_DFLUSH);
 	write_unlock(&journal->j_state_lock);
 
 	/*
@@ -2147,6 +2149,7 @@ start_journal_io:
  */
 static void jrnl_comp_jbd2_finish_flushed_transaction(jrnl_comp_journal_t *journal)
 {
+	struct jrnl_comp_fp_txn_snap fp_snap;
 	jrnl_comp_transaction_t *commit_transaction;
 	struct jrnl_comp_journal_head *jh;
 	int err = 0;
@@ -2258,7 +2261,7 @@ static void jrnl_comp_jbd2_finish_flushed_transaction(jrnl_comp_journal_t *journ
 	write_lock(&journal->j_state_lock);
 	J_ASSERT(commit_transaction->t_state == T_COMMIT_DFLUSH);
 	commit_transaction->t_state = T_COMMIT_JFLUSH;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_COMMIT_JFLUSH, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_COMMIT_JFLUSH);
 	write_unlock(&journal->j_state_lock);
 
 	if (commit_transaction->t_cbh)
@@ -2514,12 +2517,15 @@ restart_loop:
 	if (journal->j_flushing_transactions == commit_transaction)
 		journal->j_flushing_transactions = NULL;
 	commit_transaction->t_state = T_FINISHED;
-	jrnl_comp_fp_epoch(journal, commit_transaction->t_tid, FP_E_FINISHED, 0);
+	jrnl_comp_fp_mark(commit_transaction, FP_E_FINISHED);
+	/* Copy under the lock: checkpointing may free the transaction after it. */
+	jrnl_comp_fp_txn_snapshot(commit_transaction, &fp_snap);
 	if (!commit_transaction->t_checkpoint_list) {
 		__jrnl_comp_jbd2_journal_drop_transaction(journal, commit_transaction);
 		free_transaction = true;
 	}
 	spin_unlock(&journal->j_list_lock);
+	jrnl_comp_fp_txn_emit(journal, &fp_snap);
 
 	if (free_transaction)
 		jrnl_comp_jbd2_journal_free_transaction(commit_transaction);
@@ -2597,9 +2603,9 @@ void jrnl_comp_jbd2_journal_barrier_flush_transaction(jrnl_comp_journal_t *journ
 	journal->j_flush_sequence = durable_tid;
 	trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, durable_tid,
 		journal->j_jrnl_comp_cjfs_generation, err ? "retired_error" : "durable", 1);
+	write_unlock(&journal->j_state_lock);
 	jrnl_comp_fp_epoch(journal, durable_tid,
 			   err ? FP_E_RETIRED_ERROR : FP_E_DURABLE, n);
-	write_unlock(&journal->j_state_lock);
 	wake_up_all(&journal->j_wait_done_flush);
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
 	if (diag_enabled)

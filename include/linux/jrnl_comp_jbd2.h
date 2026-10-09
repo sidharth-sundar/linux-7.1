@@ -602,6 +602,12 @@ struct jrnl_comp_transaction_s
 	bool t_jrnl_comp_cjfs_eager;
 	unsigned int t_jrnl_comp_cjfs_window_us;
 	u64 t_jrnl_comp_cjfs_generation;
+#ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
+	/* Footprint phase times (ktime ns, index = phase), emitted once at finish. */
+	u64 t_fp_ts[11];
+	unsigned int t_fp_reopens;
+	bool t_fp_sampled;
+#endif
 	/* Pointer to the journal for this transaction. [no locking] */
 	jrnl_comp_journal_t		*t_journal;
 

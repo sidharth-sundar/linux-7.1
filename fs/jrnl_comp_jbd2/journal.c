@@ -483,6 +483,8 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 	/* JRNL_COMP_CJFS */
 	jrnl_comp_tid_t ver_tid = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(transaction);
 	unsigned int fp_source = FP_S_FROZEN_PRIOR;
+	u64 fp_frozen_ns = 0, fp_submit_ns = 0;
+	bool fp_on = jrnl_comp_fp_logbuf_on(transaction->t_tid, bh_in->b_blocknr);
 
 	/*
 	 * The buffer really shouldn't be locked: only the current committing
@@ -548,8 +550,8 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 
 		jh_in->b_jh_entry[ver_tid]->b_frozen_data = tmp;
 		fp_source = do_escape ? FP_S_ESCAPE_COPY : FP_S_EAGER_COPY;
-		jrnl_comp_fp_logbuf(journal->j_fs_dev->bd_dev, transaction->t_tid,
-				    bh_in->b_blocknr, FP_L_FROZEN, fp_source, 0);
+		if (fp_on)
+			fp_frozen_ns = ktime_get_ns();
 		ji_wait(journal, transaction->t_tid, JI_LOG_COPY, bh_in,
 			memcpy_from_folio(tmp, new_folio, new_offset, bh_in->b_size));
 		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, transaction->t_tid,
@@ -583,8 +585,8 @@ escape_done:
 #ifdef CONFIG_JRNL_COMP_JBD2_FOOTPRINT
 	io->fp_tid = transaction->t_tid;
 #endif
-	jrnl_comp_fp_logbuf(journal->j_fs_dev->bd_dev, transaction->t_tid,
-			    bh_in->b_blocknr, FP_L_SUBMIT, fp_source, 0);
+	if (fp_on)
+		fp_submit_ns = ktime_get_ns();
 	set_buffer_mapped(new_bh);
 	set_buffer_dirty(new_bh);
 
@@ -601,6 +603,15 @@ escape_done:
 	spin_unlock(&journal->j_list_lock);
 	set_buffer_shadow(bh_in);
 	spin_unlock(&jh_in->b_state_lock);
+	if (fp_on) {
+		dev_t dev = journal->j_fs_dev->bd_dev;
+
+		if (fp_frozen_ns)
+			jrnl_comp_fp_logbuf(dev, transaction->t_tid, bh_in->b_blocknr,
+					    FP_L_FROZEN, fp_source, 0, fp_frozen_ns);
+		jrnl_comp_fp_logbuf(dev, transaction->t_tid, bh_in->b_blocknr,
+				    FP_L_SUBMIT, fp_source, 0, fp_submit_ns);
+	}
 
 	return do_escape;
 }
@@ -633,7 +644,7 @@ static int __jrnl_comp_jbd2_log_start_commit(jrnl_comp_journal_t *journal, jrnl_
 		 */
 
 		journal->j_commit_request = target;
-		jrnl_comp_fp_epoch(journal, target, FP_E_REQUEST, 0);
+		jrnl_comp_fp_mark(journal->j_running_transaction, FP_E_REQUEST);
 		jrnl_comp_jbd2_debug(1, "JRNL_COMP_JBD2: requesting commit %u/%u\n",
 			  journal->j_commit_request,
 			  journal->j_commit_sequence);
