@@ -2792,7 +2792,6 @@ restart_loop:
 
 	if (free_transaction)
 		jrnl_comp_jbd2_journal_free_transaction(commit_transaction);
-	wake_up_all(&journal->j_wait_done_flush);
 }
 
 /*
