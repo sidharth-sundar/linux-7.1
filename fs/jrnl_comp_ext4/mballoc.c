@@ -4105,6 +4105,7 @@ jrnl_comp_ext4_mb_mark_context(jrnl_comp_handle_t *handle, struct super_block *s
 	struct buffer_head *gdp_bh;
 	int err;
 	unsigned int i, already, changed = len;
+	bool synthesized = false;
 
 	KUNIT_STATIC_STUB_REDIRECT(jrnl_comp_ext4_mb_mark_context,
 				   handle, sb, state, group, blkoff, len,
@@ -4143,6 +4144,7 @@ jrnl_comp_ext4_mb_mark_context(jrnl_comp_handle_t *handle, struct super_block *s
 		gdp->bg_flags &= cpu_to_le16(~JRNL_COMP_EXT4_BG_BLOCK_UNINIT);
 		jrnl_comp_ext4_free_group_clusters_set(sb, gdp,
 			jrnl_comp_ext4_free_clusters_after_init(sb, group, gdp));
+		synthesized = true;
 	}
 
 	if (flags & JRNL_COMP_EXT4_MB_BITMAP_MARKED_CHECK) {
@@ -4181,10 +4183,20 @@ jrnl_comp_ext4_mb_mark_context(jrnl_comp_handle_t *handle, struct super_block *s
 			atomic64_add(changed, &fg->free_clusters);
 	}
 
-	err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, bitmap_bh);
+	/*
+	 * Only bits blkoff .. blkoff + len - 1 changed (their checksum lives in
+	 * the descriptor), unless the bitmap of an uninitialized group was
+	 * synthesized in memory: log that one whole.
+	 */
+	if (synthesized || !len)
+		err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, bitmap_bh);
+	else
+		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bitmap_bh,
+				blkoff / 8, (blkoff + len - 1) / 8 - blkoff / 8 + 1);
 	if (err)
 		goto out_err;
-	err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, gdp_bh);
+	err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, gdp_bh,
+			(char *)gdp - gdp_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
 	if (err)
 		goto out_err;
 

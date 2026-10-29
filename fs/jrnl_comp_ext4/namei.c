@@ -409,6 +409,45 @@ int jrnl_comp_ext4_handle_dirty_dirblock(jrnl_comp_handle_t *handle,
 	return jrnl_comp_ext4_handle_dirty_metadata(handle, inode, bh);
 }
 
+/*
+ * As jrnl_comp_ext4_handle_dirty_dirblock() when only bytes offset ..
+ * offset + length - 1 of a leaf block changed: mark those and, with
+ * metadata_csum, the checksum tail at the end of the block.
+ */
+static int jrnl_comp_ext4_handle_dirty_dirblock_range(jrnl_comp_handle_t *handle,
+			       struct inode *inode, struct buffer_head *bh,
+			       unsigned int offset, unsigned int length)
+{
+	unsigned int tail = sizeof(struct jrnl_comp_ext4_dir_entry_tail);
+	int err;
+
+	jrnl_comp_ext4_dirblock_csum_set(inode, bh);
+	err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, inode, bh, offset, length);
+	if (err || !jrnl_comp_ext4_has_feature_metadata_csum(inode->i_sb) ||
+	    offset + length >= bh->b_size)
+		return err;
+	return jrnl_comp_ext4_handle_dirty_metadata_range(handle, inode, bh,
+					    bh->b_size - tail, tail);
+}
+
+/* Offset of the entry that ends at target (0 if target is the first). */
+static unsigned int dirent_prev_offset(struct buffer_head *bh, unsigned int blocksize,
+				       unsigned int target)
+{
+	unsigned int off = 0, prev = 0, rlen;
+
+	while (off < target) {
+		rlen = jrnl_comp_ext4_rec_len_from_disk(
+			((struct jrnl_comp_ext4_dir_entry_2 *)(bh->b_data + off))->rec_len,
+			blocksize);
+		if (!rlen)
+			return 0;
+		prev = off;
+		off += rlen;
+	}
+	return off == target ? prev : 0;
+}
+
 static struct dx_countlimit *get_dx_countlimit(struct inode *inode,
 					       struct jrnl_comp_ext4_dir_entry *dirent,
 					       int *offset)
@@ -2111,6 +2150,13 @@ static int add_dirent_to_buf(jrnl_comp_handle_t *handle, struct jrnl_comp_ext4_f
 			     struct buffer_head *bh)
 {
 	unsigned int	blocksize = dir->i_sb->s_blocksize;
+	unsigned int	offset, length, header;
+	/*
+	 * A caller-positioned de is in a block this handle just appended,
+	 * split or repacked: log that block whole. Only an insertion into an
+	 * existing block found here can be logged as a byte range.
+	 */
+	bool		ranged = !de, split;
 	int		csum_size = 0;
 	int		err, err2;
 
@@ -2131,6 +2177,18 @@ static int add_dirent_to_buf(jrnl_comp_handle_t *handle, struct jrnl_comp_ext4_f
 		return err;
 	}
 
+	/*
+	 * The insertion writes the new entry (header, name, hash) and, when it
+	 * splits a live entry, that entry's header (its new rec_len). The slack
+	 * after the new name is not touched.
+	 */
+	offset = (char *)de - bh->b_data;
+	length = jrnl_comp_ext4_dir_rec_len(fname_len(fname), dir);
+	split = de->inode != 0;
+	if (split)
+		offset += jrnl_comp_ext4_dir_rec_len(de->name_len, dir);
+	header = (char *)de - bh->b_data;
+
 	/* By now the buffer is marked for journaling */
 	jrnl_comp_ext4_insert_dentry(dir, inode, de, blocksize, fname);
 
@@ -2150,7 +2208,13 @@ static int add_dirent_to_buf(jrnl_comp_handle_t *handle, struct jrnl_comp_ext4_f
 	inode_inc_iversion(dir);
 	err2 = jrnl_comp_ext4_mark_inode_dirty(handle, dir);
 	BUFFER_TRACE(bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_dirblock(handle, dir, bh);
+	if (!ranged)
+		err = jrnl_comp_ext4_handle_dirty_dirblock(handle, dir, bh);
+	else
+		err = split ? jrnl_comp_ext4_handle_dirty_metadata_range(handle, dir, bh, header,
+				offsetof(struct jrnl_comp_ext4_dir_entry_2, name)) : 0;
+	if (ranged && !err)
+		err = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, dir, bh, offset, length);
 	if (err)
 		jrnl_comp_ext4_std_error(dir->i_sb, err);
 	return err ? err : err2;
@@ -2710,6 +2774,7 @@ static int jrnl_comp_ext4_delete_entry(jrnl_comp_handle_t *handle,
 			     struct buffer_head *bh)
 {
 	int err, csum_size = 0;
+	unsigned int blocksize = dir->i_sb->s_blocksize, offset, end;
 
 	if (jrnl_comp_ext4_has_inline_data(dir)) {
 		int has_inline_data = 1;
@@ -2728,13 +2793,18 @@ static int jrnl_comp_ext4_delete_entry(jrnl_comp_handle_t *handle,
 	if (unlikely(err))
 		goto out;
 
+	/* Deletion rewrites de_del and the rec_len of the entry before it. */
+	offset = (char *)de_del - bh->b_data;
+	end = offset + jrnl_comp_ext4_rec_len_from_disk(de_del->rec_len, blocksize);
+	offset = dirent_prev_offset(bh, blocksize, offset);
 	err = jrnl_comp_ext4_generic_delete_entry(dir, de_del, bh, bh->b_data,
 					dir->i_sb->s_blocksize, csum_size);
 	if (err)
 		goto out;
 
 	BUFFER_TRACE(bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_dirblock(handle, dir, bh);
+	err = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, dir, bh, offset,
+					       min(end, blocksize) - offset);
 	if (unlikely(err))
 		goto out;
 

@@ -343,11 +343,15 @@ void jrnl_comp_ext4_free_inode(jrnl_comp_handle_t *handle, struct inode *inode)
 			atomic_dec(&fg->used_dirs);
 	}
 	BUFFER_TRACE(bh2, "call jrnl_comp_ext4_handle_dirty_metadata");
-	fatal = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, bh2);
+	/* Only this group's descriptor (with its checksums) changed. */
+	fatal = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bh2,
+			(char *)gdp - bh2->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
 out:
 	if (cleared) {
 		BUFFER_TRACE(bitmap_bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-		err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, bitmap_bh);
+		/* Only the cleared bit changed; its checksum lives in the descriptor. */
+		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bitmap_bh,
+				bit / 8, 1);
 		if (!fatal)
 			fatal = err;
 	} else {
@@ -1128,7 +1132,17 @@ next_group:
 
 got:
 	BUFFER_TRACE(inode_bitmap_bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, inode_bitmap_bh);
+	/*
+	 * Only the bit for ino - 1 changed, unless the bitmap of an
+	 * uninitialized group was synthesized in memory: its home block may
+	 * hold anything, so log it whole.
+	 */
+	if (jrnl_comp_ext4_has_group_desc_csum(sb) &&
+	    (gdp->bg_flags & cpu_to_le16(JRNL_COMP_EXT4_BG_INODE_UNINIT)))
+		err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, inode_bitmap_bh);
+	else
+		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL,
+				inode_bitmap_bh, (ino - 1) / 8, 1);
 	if (err) {
 		jrnl_comp_ext4_std_error(sb, err);
 		goto out;
@@ -1237,7 +1251,8 @@ got:
 	jrnl_comp_ext4_unlock_group(sb, group);
 
 	BUFFER_TRACE(group_desc_bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, group_desc_bh);
+	err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, group_desc_bh,
+			(char *)gdp - group_desc_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
 	if (err) {
 		jrnl_comp_ext4_std_error(sb, err);
 		goto out;
