@@ -854,6 +854,7 @@ static int jrnl_comp_ext4_sample_last_mounted(struct super_block *sb,
 	struct path path;
 	char buf[64], *cp;
 	jrnl_comp_handle_t *handle;
+	unsigned int es_off;
 	int err;
 
 	if (likely(jrnl_comp_ext4_test_mount_flag(sb, JRNL_COMP_EXT4_MF_MNTDIR_SAMPLED)))
@@ -890,7 +891,14 @@ static int jrnl_comp_ext4_sample_last_mounted(struct super_block *sb,
 	strtomem_pad(sbi->s_es->s_last_mounted, cp, 0);
 	jrnl_comp_ext4_superblock_csum_set(sb);
 	unlock_buffer(sbi->s_sbh);
-	jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, sbi->s_sbh);
+	/* Only s_last_mounted and the superblock checksum changed. */
+	es_off = (char *)sbi->s_es - sbi->s_sbh->b_data;
+	jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, sbi->s_sbh,
+			es_off + offsetof(struct jrnl_comp_ext4_super_block, s_last_mounted),
+			sizeof(sbi->s_es->s_last_mounted));
+	jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, sbi->s_sbh,
+			es_off + offsetof(struct jrnl_comp_ext4_super_block, s_checksum),
+			sizeof(sbi->s_es->s_checksum));
 out_journal:
 	jrnl_comp_ext4_journal_stop(handle);
 out:
