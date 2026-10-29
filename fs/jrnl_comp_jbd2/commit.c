@@ -56,6 +56,32 @@ MODULE_PARM_DESC(pipeline_commit,
 		 "Start the next commit without waiting for the previous commit record");
 
 /*
+ * When a sub-block transaction fits in one container (every logged buffer has
+ * a sub-block image, no revokes, no async_commit), write that container as the
+ * transaction's only log block, with the commit record's PREFLUSH/FUA, instead
+ * of a type-6 container followed by a commit block. Recovery accepts it as a
+ * committed transaction (type 7). Read once per commit.
+ */
+static bool subblock_onecommit;
+module_param(subblock_onecommit, bool, 0644);
+MODULE_PARM_DESC(subblock_onecommit,
+		 "Write a sub-block transaction that fits in one block as a self-committing container");
+/* Self-committing containers submitted, all journals (diagnostic, approximate). */
+static unsigned long subblock_onecommits;
+module_param(subblock_onecommits, ulong, 0444);
+MODULE_PARM_DESC(subblock_onecommits, "Self-committing containers submitted since load");
+/* Containers prepared as self-committing but written as type 6 (diagnostic). */
+static unsigned long subblock_onecommit_demoted;
+module_param(subblock_onecommit_demoted, ulong, 0444);
+MODULE_PARM_DESC(subblock_onecommit_demoted,
+		 "Self-committing containers demoted to ordinary containers since load");
+/* Fit tests that found t_nr_buffers different from the list length (diagnostic). */
+static unsigned long subblock_onecommit_miscount;
+module_param(subblock_onecommit_miscount, ulong, 0444);
+MODULE_PARM_DESC(subblock_onecommit_miscount,
+		 "Committing transactions whose buffer count differed from their list");
+
+/*
  * IO end handler for temporary buffer_heads handling writes to the journal.
  */
 static void journal_end_buffer_io_sync(struct buffer_head *bh, int uptodate)
@@ -115,14 +141,99 @@ static void journal_submit_subblock(jrnl_comp_transaction_t *t, struct buffer_he
 }
 
 /*
+ * The expanded dirty mask of jh's entry in t, or 0 if the buffer must be
+ * logged as a full image. Also returns the next buffer on t's list.
+ */
+static unsigned long long journal_subblock_mask(jrnl_comp_transaction_t *t,
+		struct jrnl_comp_journal_head *jh, struct b_jh_entry *entry,
+		struct jrnl_comp_journal_head **next)
+{
+	unsigned int size = t->t_journal->j_blocksize, units = size / 64;
+	unsigned long long mask;
+
+	spin_lock(&jh->b_state_lock);
+	*next = entry->b_tnext;
+	mask = entry->b_subblock_tid == t->t_tid ?
+		entry->b_subblock_dirty : ~0ULL;
+	if (entry->b_triggers || entry->b_frozen_triggers)
+		mask = ~0ULL;
+	spin_unlock(&jh->b_state_lock);
+	mask = jrnl_comp_jbd2_sb_expand(mask, t->t_subblock_granularity);
+	if (!mask || mask == ~0ULL || jrnl_comp_jh2bh(jh)->b_size != size)
+		return 0;
+	/* Never turn an invalid out-of-block mark into a partial image. */
+	if (units < 64 && (mask >> units))
+		return 0;
+	return mask;
+}
+
+/* Container bytes (records and payload) needed for one source's mask. */
+static unsigned int journal_subblock_required(unsigned long long mask, unsigned int units,
+					      unsigned int *bytes)
+{
+	unsigned int i, runs = 0;
+
+	*bytes = 0;
+	for (i = 0; i < units; i++) {
+		if (!(mask & (1ULL << i)))
+			continue;
+		*bytes += 64;
+		if (!i || !(mask & (1ULL << (i - 1))))
+			runs++;
+	}
+	return *bytes + runs * JRNL_COMP_JBD2_SB_RECORD_SIZE;
+}
+
+/*
+ * Can t be written as one self-committing container? Every buffer must take a
+ * sub-block image and all of them must fit in one block. A committing
+ * transaction's masks no longer change, so the packer sees the same answer.
+ */
+static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
+{
+	jrnl_comp_journal_t *j = t->t_journal;
+	struct jrnl_comp_journal_head *first = t->t_buffers, *jh = first, *next;
+	unsigned int size = j->j_blocksize, units = size / 64;
+	unsigned int used = JRNL_COMP_JBD2_SB_HEADER_SIZE, sources = 0, bytes;
+	int slot = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(t);
+
+	if (!t->t_subblock_granularity || !jh || !t->t_jrnl_comp_cjfs_eager ||
+	    !jrnl_comp_jbd2_has_feature_subblock(j) || !jrnl_comp_jbd2_has_feature_csum3(j) ||
+	    jrnl_comp_jbd2_has_feature_async_commit(j) || !jrnl_comp_jbd2_sb_size_valid(size))
+		return false;
+	/* Walk the whole circular list: every buffer must go into the container. */
+	do {
+		unsigned long long mask = journal_subblock_mask(t, jh, jh->b_jh_entry[slot], &next);
+
+		if (!mask)
+			return false;
+		used += journal_subblock_required(mask, units, &bytes);
+		if (used > size || ++sources > 64)
+			return false;
+		jh = next;
+	} while (jh && jh != first);
+	/* The packer visits t_nr_buffers entries; it must cover the list. */
+	if (sources != t->t_nr_buffers) {
+		WRITE_ONCE(subblock_onecommit_miscount, READ_ONCE(subblock_onecommit_miscount) + 1);
+		return false;
+	}
+	return true;
+}
+
+/*
  * Harvest compact-eligible buffers before the conventional descriptor loop.
  * A source fits entirely in one packed block or stays on the full-image path.
  * Thus packed allocation uses at most one log block per removed source, within
  * the original full-image credit reservation. get_descriptor_buffer consumes
  * one credit per actual packed block; do not charge each packed source again.
  */
+/*
+ * With commit != NULL the caller has checked journal_subblock_onecommit_fits():
+ * everything goes into one type-7 container, which is neither filed on
+ * log_bufs nor submitted here but returned to be written as the commit record.
+ */
 static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *io_bufs,
-				 struct list_head *log_bufs)
+				 struct list_head *log_bufs, struct buffer_head **commit)
 {
 	jrnl_comp_journal_t *j = t->t_journal;
 	struct jrnl_comp_journal_head *jh = t->t_buffers;
@@ -131,6 +242,7 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 	unsigned int gran = t->t_subblock_granularity;
 	unsigned int size = j->j_blocksize, units = size / 64;
 	int remaining = t->t_nr_buffers, slot = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(t), err = 0;
+	unsigned int type;
 
 	if (!gran)
 		return 0;
@@ -142,35 +254,22 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 		struct b_jh_entry *entry = jh->b_jh_entry[slot];
 		struct buffer_head *source = jrnl_comp_jh2bh(jh), *shadow;
 		unsigned long long mask;
-		unsigned int i, bytes = 0, runs = 0, required, used;
+		unsigned int i, bytes, required, used;
 		const unsigned char *image;
 		int escaped;
 
-		spin_lock(&jh->b_state_lock);
-		next = entry->b_tnext;
-		mask = entry->b_subblock_tid == t->t_tid ?
-			entry->b_subblock_dirty : ~0ULL;
-		if (entry->b_triggers || entry->b_frozen_triggers)
-			mask = ~0ULL;
-		spin_unlock(&jh->b_state_lock);
-		mask = jrnl_comp_jbd2_sb_expand(mask, gran);
-		if (!mask || mask == ~0ULL || source->b_size != size)
+		mask = journal_subblock_mask(t, jh, entry, &next);
+		if (!mask)
 			goto next;
-		/* Never turn an invalid out-of-block mark into a partial image. */
-		if (units < 64 && (mask >> units))
-			goto next;
-		for (i = 0; i < units; i++) {
-			if (!(mask & (1ULL << i)))
-				continue;
-			bytes += 64;
-			if (!i || !(mask & (1ULL << (i - 1))))
-				runs++;
-		}
-		required = bytes + runs * JRNL_COMP_JBD2_SB_RECORD_SIZE;
+		required = journal_subblock_required(mask, units, &bytes);
 		if (required > size - JRNL_COMP_JBD2_SB_HEADER_SIZE)
 			goto next;
 		used = packed ? jrnl_comp_jbd2_sb_get16((unsigned char *)packed->b_data + 16) : 0;
 		if (packed && required > size - used) {
+			if (WARN_ON_ONCE(commit)) {
+				err = -EFSCORRUPTED;
+				break;
+			}
 			journal_submit_subblock(t, packed);
 			packed = NULL;
 		}
@@ -180,18 +279,20 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 				err = -ENOMEM;
 				break;
 			}
-			packed = jrnl_comp_jbd2_journal_get_descriptor_buffer(t, JRNL_COMP_JBD2_SB_TYPE);
+			type = commit ? JRNL_COMP_JBD2_SB_COMMIT_TYPE : JRNL_COMP_JBD2_SB_TYPE;
+			packed = jrnl_comp_jbd2_journal_get_descriptor_buffer(t, type);
 			if (!packed) {
 				kfree(io);
 				err = -EIO;
 				break;
 			}
-			jrnl_comp_jbd2_sb_init((unsigned char *)packed->b_data, packed->b_size,
-				     t->t_tid, gran);
+			jrnl_comp_jbd2_sb_init_type((unsigned char *)packed->b_data, packed->b_size,
+				     t->t_tid, gran, type);
 			packed->b_private = io;
 			set_buffer_jwrite(packed);
 			set_buffer_dirty(packed);
-			jrnl_comp_jbd2_file_log_bh(log_bufs, packed);
+			if (!commit)
+				jrnl_comp_jbd2_file_log_bh(log_bufs, packed);
 		}
 		atomic_inc(&source->b_count);
 		set_buffer_jwrite(source);
@@ -235,9 +336,46 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 next:
 		jh = next;
 	}
-	if (packed)
+	if (packed && commit)
+		*commit = packed;
+	else if (packed)
 		journal_submit_subblock(t, packed);
 	return err;
+}
+
+/*
+ * Write a self-committing container as the commit record: after ordered data
+ * and with the commit record's PREFLUSH/FUA. Its completion also completes the
+ * packed sources' shadows. On an aborted journal nothing is written, but the
+ * shadows are still released (as failed) so the flush side does not hang.
+ */
+static void journal_submit_subblock_commit(jrnl_comp_journal_t *journal,
+					   jrnl_comp_transaction_t *t, struct buffer_head *bh)
+{
+	blk_opf_t write_flags = REQ_OP_WRITE | JRNL_COMP_JBD2_JOURNAL_REQ_FLAGS;
+	struct timespec64 now;
+
+	if (is_journal_aborted(journal)) {
+		lock_buffer(bh);
+		clear_buffer_dirty(bh);
+		journal_end_subblock_io(bh, 0);
+		return;
+	}
+	ktime_get_coarse_real_ts64(&now);
+	jrnl_comp_jbd2_sb_put32((unsigned char *)bh->b_data + JRNL_COMP_JBD2_SB_TIME_OFFSET,
+				(u32)now.tv_sec);
+	jrnl_comp_jbd2_subblock_set_csum(journal, bh);
+	lock_buffer(bh);
+	clear_buffer_dirty(bh);
+	set_buffer_uptodate(bh);
+	bh->b_end_io = journal_end_subblock_io;
+	journal->j_subblock_containers++;
+	if (journal->j_flags & JRNL_COMP_JBD2_BARRIER)
+		write_flags |= REQ_PREFLUSH | REQ_FUA;
+	WRITE_ONCE(subblock_onecommits, READ_ONCE(subblock_onecommits) + 1);
+	trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, t->t_tid,
+		t->t_jrnl_comp_cjfs_generation, "subblock_onecommit", 1);
+	submit_bh(write_flags, bh);
 }
 
 /*
@@ -1528,6 +1666,7 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 	bool pipelined = READ_ONCE(pipeline_commit);
 	bool reopen;
 	unsigned int inflight = 0;
+	struct buffer_head *onecommit = NULL;
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
 	struct jrnl_comp_jbd2_interval_ctx diag_ctx;
 	bool diag_enabled = trace_jrnl_comp_jbd2_interval_enabled();
@@ -1822,7 +1961,10 @@ op_coalescing:
 	bufs = 0;
 	descriptor = NULL;
 	dispatch_start = ktime_get();
-	err = journal_pack_subblocks(commit_transaction, &t_io_bufs, &t_log_bufs);
+	/* Revoke blocks, if any, are already on t_log_bufs. */
+	err = journal_pack_subblocks(commit_transaction, &t_io_bufs, &t_log_bufs,
+			READ_ONCE(subblock_onecommit) && list_empty(&t_log_bufs) &&
+			journal_subblock_onecommit_fits(commit_transaction) ? &onecommit : NULL);
 	if (err)
 		jrnl_comp_jbd2_journal_abort(journal, err);
 	while (commit_transaction->t_buffers) {
@@ -2063,6 +2205,37 @@ start_journal_io:
 	blk_finish_plug(&plug);
 
 	/*
+	 * A self-committing container is the transaction's only log block and
+	 * its commit record. Ordered data has completed above. Its packed
+	 * shadows complete with it; hand them to the flush side unwaited, so a
+	 * pipelined commit thread does not wait for the record here.
+	 */
+	if (onecommit && (commit_transaction->t_buffers || !list_empty(&t_log_bufs))) {
+		/*
+		 * Something else of this transaction reached the log, so the
+		 * container cannot be its commit record: write it as an
+		 * ordinary type-6 container and commit with a commit block.
+		 */
+		jrnl_comp_jbd2_sb_put32((unsigned char *)onecommit->b_data + 4, JRNL_COMP_JBD2_SB_TYPE);
+		jrnl_comp_jbd2_file_log_bh(&t_log_bufs, onecommit);
+		journal_submit_subblock(commit_transaction, onecommit);
+		WRITE_ONCE(subblock_onecommit_demoted, READ_ONCE(subblock_onecommit_demoted) + 1);
+		onecommit = NULL;
+	}
+	if (onecommit) {
+		journal_submit_subblock_commit(journal, commit_transaction, onecommit);
+		commit_transaction->t_cbh = onecommit;
+		while (!list_empty(&t_io_bufs)) {
+			struct buffer_head *bh = list_entry(t_io_bufs.prev,
+							    struct buffer_head,
+							    b_assoc_buffers);
+
+			jrnl_comp_jbd2_unfile_log_bh(bh);
+			jrnl_comp_jbd2_file_log_bh(&commit_transaction->t_io_bufs, bh);
+		}
+	}
+
+	/*
 	 * Here, we wait for the completion of dispatch. Because we don't have
 	 * an order-preserving block layer yet, I commented this code out now.
 	 * If the order-preserving block layer is implemented, We can
@@ -2095,7 +2268,7 @@ start_journal_io:
 		jrnl_comp_jbd2_file_log_bh(&commit_transaction->t_log_bufs, bh);
 	}
 
-	if (!jrnl_comp_jbd2_has_feature_async_commit(journal)) {
+	if (!onecommit && !jrnl_comp_jbd2_has_feature_async_commit(journal)) {
 		err = journal_submit_commit_record(journal, commit_transaction,
 					      &commit_transaction->t_cbh,
 					      commit_transaction->t_crc32_sum);

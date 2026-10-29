@@ -12,7 +12,15 @@
 #define JRNL_COMP_JBD2_SB_RECORD_SIZE 12U
 #define JRNL_COMP_JBD2_SB_MAGIC 0xc03b3998U
 #define JRNL_COMP_JBD2_SB_TYPE 6U
+/*
+ * Self-committing container: the same layout as type 6, and the only log block
+ * of its transaction. A valid checksum and sequence make the transaction
+ * committed; the word at JRNL_COMP_JBD2_SB_TIME_OFFSET holds the commit time
+ * (seconds, low 32 bits) instead of a reserved zero.
+ */
+#define JRNL_COMP_JBD2_SB_COMMIT_TYPE 7U
 #define JRNL_COMP_JBD2_SB_VERSION 1U
+#define JRNL_COMP_JBD2_SB_TIME_OFFSET 20U
 #define JRNL_COMP_JBD2_SB_CSUM_OFFSET 24U
 
 /* Container size is the journal block size, not an on-disk fixed constant.
@@ -65,24 +73,38 @@ static inline int jrnl_comp_jbd2_sb_granularity_valid(unsigned int granularity)
 	return granularity == 64 || granularity == 128 || granularity == 256;
 }
 
+static inline int jrnl_comp_jbd2_sb_type_valid(unsigned int type)
+{
+	return type == JRNL_COMP_JBD2_SB_TYPE || type == JRNL_COMP_JBD2_SB_COMMIT_TYPE;
+}
+
 /* Caller provides exactly one writable filesystem block. */
-static inline int jrnl_comp_jbd2_sb_init(unsigned char *data, unsigned int size,
-			      unsigned int sequence, unsigned int granularity)
+static inline int jrnl_comp_jbd2_sb_init_type(unsigned char *data, unsigned int size,
+			      unsigned int sequence, unsigned int granularity,
+			      unsigned int type)
 {
 	unsigned int i;
 
 	if (!jrnl_comp_jbd2_sb_size_valid(size) ||
-	    !jrnl_comp_jbd2_sb_granularity_valid(granularity))
+	    !jrnl_comp_jbd2_sb_granularity_valid(granularity) ||
+	    !jrnl_comp_jbd2_sb_type_valid(type))
 		return -1;
 	for (i = 0; i < size; i++)
 		data[i] = 0;
 	jrnl_comp_jbd2_sb_put32(data, JRNL_COMP_JBD2_SB_MAGIC);
-	jrnl_comp_jbd2_sb_put32(data + 4, JRNL_COMP_JBD2_SB_TYPE);
+	jrnl_comp_jbd2_sb_put32(data + 4, type);
 	jrnl_comp_jbd2_sb_put32(data + 8, sequence);
 	jrnl_comp_jbd2_sb_put16(data + 12, JRNL_COMP_JBD2_SB_VERSION);
 	jrnl_comp_jbd2_sb_put16(data + 14, granularity);
 	jrnl_comp_jbd2_sb_put16(data + 16, JRNL_COMP_JBD2_SB_HEADER_SIZE);
 	return 0;
+}
+
+static inline int jrnl_comp_jbd2_sb_init(unsigned char *data, unsigned int size,
+			      unsigned int sequence, unsigned int granularity)
+{
+	return jrnl_comp_jbd2_sb_init_type(data, size, sequence, granularity,
+					   JRNL_COMP_JBD2_SB_TYPE);
 }
 
 /*
@@ -127,18 +149,20 @@ static inline int jrnl_comp_jbd2_sb_append(unsigned char *data, unsigned int siz
  * bounds, reserved blocks, transaction order, revokes and feature negotiation
  * are also caller responsibilities. Empty containers are not valid log records.
  */
-static inline int jrnl_comp_jbd2_sb_validate(const unsigned char *data, unsigned int size,
-				 unsigned int sequence)
+static inline int jrnl_comp_jbd2_sb_validate_type(const unsigned char *data, unsigned int size,
+				 unsigned int sequence, unsigned int type)
 {
 	unsigned int granularity, used, records, pos, i;
 
-	if (!jrnl_comp_jbd2_sb_size_valid(size))
+	if (!jrnl_comp_jbd2_sb_size_valid(size) || !jrnl_comp_jbd2_sb_type_valid(type))
 		return -1;
 	if (jrnl_comp_jbd2_sb_get32(data) != JRNL_COMP_JBD2_SB_MAGIC ||
-	    jrnl_comp_jbd2_sb_get32(data + 4) != JRNL_COMP_JBD2_SB_TYPE ||
+	    jrnl_comp_jbd2_sb_get32(data + 4) != type ||
 	    jrnl_comp_jbd2_sb_get32(data + 8) != sequence ||
 	    jrnl_comp_jbd2_sb_get16(data + 12) != JRNL_COMP_JBD2_SB_VERSION ||
-	    jrnl_comp_jbd2_sb_get32(data + 20) || jrnl_comp_jbd2_sb_get32(data + 28))
+	    (type == JRNL_COMP_JBD2_SB_TYPE &&
+	     jrnl_comp_jbd2_sb_get32(data + JRNL_COMP_JBD2_SB_TIME_OFFSET)) ||
+	    jrnl_comp_jbd2_sb_get32(data + 28))
 		return -1;
 	granularity = jrnl_comp_jbd2_sb_get16(data + 14);
 	used = jrnl_comp_jbd2_sb_get16(data + 16);
@@ -169,6 +193,12 @@ static inline int jrnl_comp_jbd2_sb_validate(const unsigned char *data, unsigned
 		if (data[i])
 			return -1;
 	return 0;
+}
+
+static inline int jrnl_comp_jbd2_sb_validate(const unsigned char *data, unsigned int size,
+				 unsigned int sequence)
+{
+	return jrnl_comp_jbd2_sb_validate_type(data, size, sequence, JRNL_COMP_JBD2_SB_TYPE);
 }
 
 /* Convert byte extents into a 64-byte-unit bitmap, checking overflow first. */

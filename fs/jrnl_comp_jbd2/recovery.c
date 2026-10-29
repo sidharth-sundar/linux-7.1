@@ -767,6 +767,48 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 			}
 			/* Container payload is inline: no tag-count block skipping. */
 			continue;
+		case JRNL_COMP_JBD2_SB_COMMIT_TYPE:
+			if (!jrnl_comp_jbd2_has_feature_subblock(journal) ||
+			    !jrnl_comp_jbd2_has_feature_csum3(journal)) {
+				err = -EFSCORRUPTED;
+				goto failed;
+			}
+			/*
+			 * The whole transaction is this one block. A torn or
+			 * stale container is an uncommitted transaction, as a
+			 * missing commit block is: the log ends here.
+			 */
+			if (jrnl_comp_jbd2_subblock_validate_type(journal, bh, next_commit_ID,
+						JRNL_COMP_JBD2_SB_COMMIT_TYPE)) {
+				if (pass != PASS_SCAN) {
+					err = -EFSBADCRC;
+					goto failed;
+				}
+				jrnl_comp_jbd2_debug(1, "JRNL_COMP_JBD2: invalid self-committing container in transaction %u, end of log\n",
+					  next_commit_ID);
+				goto done;
+			}
+			commit_time = jrnl_comp_jbd2_sb_get32((unsigned char *)bh->b_data +
+						    JRNL_COMP_JBD2_SB_TIME_OFFSET);
+			if (pass == PASS_SCAN) {
+				if (need_check_commit_time) {
+					if (commit_time >= last_trans_commit_time) {
+						pr_err("JRNL_COMP_JBD2: Invalid checksum found in transaction %u\n",
+						       next_commit_ID);
+						err = -EFSBADCRC;
+						goto failed;
+					}
+					goto done;
+				}
+				last_trans_commit_time = commit_time;
+				head_block = next_log_block;
+			} else if (pass == PASS_REPLAY) {
+				err = jrnl_comp_jbd2_replay_subblocks(journal, info, bh, next_commit_ID);
+				if (err)
+					goto failed;
+			}
+			next_commit_ID++;
+			continue;
 		case JRNL_COMP_JBD2_DESCRIPTOR_BLOCK:
 			/* Verify checksum first */
 			if (!jrnl_comp_jbd2_descriptor_block_csum_verify(journal,

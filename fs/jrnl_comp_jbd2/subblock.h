@@ -7,4 +7,6 @@
 /* These functions do not enable compact logging; commit/replay must opt in. */
 void jrnl_comp_jbd2_subblock_set_csum(jrnl_comp_journal_t *journal, struct buffer_head *bh);
 int jrnl_comp_jbd2_subblock_validate(jrnl_comp_journal_t *journal, struct buffer_head *bh, jrnl_comp_tid_t tid);
+int jrnl_comp_jbd2_subblock_validate_type(jrnl_comp_journal_t *journal, struct buffer_head *bh,
+					  jrnl_comp_tid_t tid, unsigned int type);
 #endif
