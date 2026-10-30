@@ -113,6 +113,29 @@ module_param(lazy_shadow_copy, bool, 0644);
 MODULE_PARM_DESC(lazy_shadow_copy,
         "Use experimental lazy shadow copying (default off; full-block depth-one only)");
 
+/*
+ * Development-only commit-time copy choice for lazy journals. The commit
+ * thread copies a buffer while a later transaction is running: its handles may
+ * write the buffer while the log write is in flight and would otherwise wait
+ * for it. With no running transaction (a lone writer waiting in fsync) the log
+ * write reads the live buffer. The writer side is unchanged and decides per
+ * buffer: it skips buffers that have a frozen copy, freezes BJ_Metadata
+ * buffers, and waits for in-flight direct writes. Either choice is safe for
+ * any buffer, so unlike lazy_shadow_copy this is read at each decision rather
+ * than captured per journal (the journal struct is fixed by the kernel build).
+ * Eager journals ignore it. The counters are commit-thread decisions summed
+ * over all lazy journals while it is set.
+ */
+static bool adaptive_shadow_copy;
+module_param(adaptive_shadow_copy, bool, 0644);
+MODULE_PARM_DESC(adaptive_shadow_copy,
+        "Lazy journals copy at commit while a later transaction runs (default off)");
+static unsigned long adaptive_copies, adaptive_direct;
+module_param(adaptive_copies, ulong, 0444);
+MODULE_PARM_DESC(adaptive_copies, "Adaptive journals: blocks copied at commit");
+module_param(adaptive_direct, ulong, 0444);
+MODULE_PARM_DESC(adaptive_direct, "Adaptive journals: blocks written from the live buffer");
+
 static int jrnl_comp_jbd2_journal_create_slab(size_t slab_size);
 
 #ifdef DEBUG_PROC_OP
@@ -536,8 +559,16 @@ int jrnl_comp_jbd2_journal_write_metadata_buffer(jrnl_comp_transaction_t *transa
 		/*
 		 * Do we need to do a data copy?
 		 */
-		if (!do_escape && !transaction->t_jrnl_comp_cjfs_eager)
-			goto escape_done;
+		if (!do_escape && !transaction->t_jrnl_comp_cjfs_eager) {
+			if (!READ_ONCE(adaptive_shadow_copy))
+				goto escape_done;
+			/* Unlocked read: only a heuristic, both choices are safe. */
+			if (!READ_ONCE(journal->j_running_transaction)) {
+				WRITE_ONCE(adaptive_direct, READ_ONCE(adaptive_direct) + 1);
+				goto escape_done;
+			}
+			WRITE_ONCE(adaptive_copies, READ_ONCE(adaptive_copies) + 1);
+		}
 
 		spin_unlock(&jh_in->b_state_lock);
 		ji_wait(journal, transaction->t_tid, JI_COPY_ALLOC, bh_in,
