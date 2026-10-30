@@ -24,6 +24,7 @@
 #include <linux/time.h>
 #include <linux/fs.h>
 #include <linux/jrnl_comp_jbd2.h>
+#include "flush_inline.h"
 #include "interval_diag.h"
 #include <trace/events/jrnl_comp_cjfs.h>
 #include <linux/errno.h>
@@ -263,7 +264,7 @@ loop:
 
 		jrnl_comp_jbd2_journal_barrier_commit_transaction(journal);
 
-		wake_up(&journal->j_wait_flush);
+		jrnl_comp_jbd2_wake_flush(journal);
 
 		write_lock(&journal->j_state_lock);
 		goto loop;
@@ -335,6 +336,8 @@ end_loop:
  *    known as checkpointing, and this thread is responsible for that job.
  */
 
+extern void jrnl_comp_jbd2_flush_lock_put(jrnl_comp_journal_t *journal);
+
 static int kjournald2flush(void *arg)
 {
 	jrnl_comp_journal_t *journal = arg;
@@ -354,6 +357,7 @@ static int kjournald2flush(void *arg)
 		if (READ_ONCE(journal->j_flags) & JRNL_COMP_JBD2_UNMOUNT)
 			break;
 	}
+	jrnl_comp_jbd2_flush_lock_put(journal);
 	write_lock(&journal->j_state_lock);
 	journal->j_task_flush = NULL;
 	write_unlock(&journal->j_state_lock);
@@ -873,7 +877,7 @@ int jrnl_comp_jbd2_log_wait_commit(jrnl_comp_journal_t *journal, jrnl_comp_tid_t
 				  tid, journal->j_flush_sequence);
 		read_unlock(&journal->j_state_lock);
 		wake_up(&journal->j_wait_commit);
-		wake_up(&journal->j_wait_flush);
+		jrnl_comp_jbd2_wake_flush(journal);
 		wait_event(journal->j_wait_done_flush,
 				!tid_gt(tid, journal->j_flush_sequence));
 		read_lock(&journal->j_state_lock);
@@ -992,7 +996,7 @@ int jrnl_comp_jbd2_complete_transaction(jrnl_comp_journal_t *journal, jrnl_comp_
 		if (tid_geq(journal->j_flush_sequence, tid))
 			need_to_wait = 0;
 		else
-			wake_up(&journal->j_wait_flush);
+			jrnl_comp_jbd2_wake_flush(journal);
 		// need_to_wait = 0;
 	}
 	read_unlock(&journal->j_state_lock);
