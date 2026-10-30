@@ -52,6 +52,61 @@
  */
 static bool pipeline_commit;
 module_param(pipeline_commit, bool, 0644);
+
+/*
+ * Run the flush stage on the commit thread instead of waking kjournald2flush.
+ * 1: serial commits, when this transaction is the only one handed off and no
+ * later commit has been requested; 2: the same, also for pipelined commits;
+ * 3: always (one journal thread): every hand-off drains the flushing list
+ * inline and nothing else wakes the flush thread, which then only exits at
+ * unmount. The two threads are serialized per journal by a mutex kept in a
+ * small global table, so the journal structure is unchanged. Read per commit;
+ * change it only with no jrnl_comp filesystem mounted.
+ */
+int jrnl_comp_jbd2_flush_inline;
+module_param_named(flush_inline, jrnl_comp_jbd2_flush_inline, int, 0644);
+MODULE_PARM_DESC(flush_inline, "Flush stage on the commit thread: 0 off, 1 serial when alone, 2 also pipelined, 3 always (one thread)");
+
+#define FLUSH_LOCKS 64
+static struct {
+	jrnl_comp_journal_t *j;
+	struct mutex m;
+} flush_lock[FLUSH_LOCKS];
+static DEFINE_SPINLOCK(flush_lock_tbl);
+
+static struct mutex *flush_lock_get(jrnl_comp_journal_t *journal)
+{
+	struct mutex *m = NULL;
+	int i;
+
+	spin_lock(&flush_lock_tbl);
+	for (i = 0; i < FLUSH_LOCKS; i++)
+		if (flush_lock[i].j == journal) {
+			m = &flush_lock[i].m;
+			goto out;
+		}
+	for (i = 0; i < FLUSH_LOCKS; i++)
+		if (!flush_lock[i].j) {
+			flush_lock[i].j = journal;
+			mutex_init(&flush_lock[i].m);
+			m = &flush_lock[i].m;
+			break;
+		}
+out:
+	spin_unlock(&flush_lock_tbl);
+	return m;
+}
+
+void jrnl_comp_jbd2_flush_lock_put(jrnl_comp_journal_t *journal)
+{
+	int i;
+
+	spin_lock(&flush_lock_tbl);
+	for (i = 0; i < FLUSH_LOCKS; i++)
+		if (flush_lock[i].j == journal)
+			flush_lock[i].j = NULL;
+	spin_unlock(&flush_lock_tbl);
+}
 MODULE_PARM_DESC(pipeline_commit,
 		 "Start the next commit without waiting for the previous commit record");
 
@@ -1669,6 +1724,8 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 	bool reopen;
 	unsigned int inflight = 0;
 	struct buffer_head *onecommit = NULL;
+	int inline_mode = READ_ONCE(jrnl_comp_jbd2_flush_inline);
+	bool lone;
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
 	struct jrnl_comp_jbd2_interval_ctx diag_ctx;
 	bool diag_enabled = trace_jrnl_comp_jbd2_interval_enabled();
@@ -2370,8 +2427,18 @@ start_journal_io:
 		atomic_read(&commit_transaction->t_handle_count));
 	journal->j_commit_sequence = commit_transaction->t_tid;
 	journal->j_committing_transaction = NULL;
+	lone = inflight == 1 && !tid_gt(journal->j_commit_request, commit_transaction->t_tid);
 	write_unlock(&journal->j_state_lock);
-	wake_up(&journal->j_wait_flush);
+	if ((inline_mode >= 3 || (lone && inline_mode >= (pipelined ? 2 : 1))) &&
+	    flush_lock_get(journal)) {
+		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, commit_transaction->t_tid,
+			commit_transaction->t_jrnl_comp_cjfs_generation, "flush_inline", inflight);
+		do
+			jrnl_comp_jbd2_journal_barrier_flush_transaction(journal);
+		while (inline_mode >= 3 && READ_ONCE(journal->j_flushing_transactions));
+	} else {
+		wake_up(&journal->j_wait_flush);
+	}
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
 	if (diag_enabled)
 		ji_emit(diag_ctx, JI_COMMIT, false, 0);
@@ -2799,7 +2866,7 @@ restart_loop:
  * the transaction is durable. This also pins the log tail through the
  * flushing list while transfer completion and the flush are pending.
  */
-void jrnl_comp_jbd2_journal_barrier_flush_transaction(jrnl_comp_journal_t *journal)
+static void __jrnl_comp_jbd2_barrier_flush_transaction(jrnl_comp_journal_t *journal)
 {
 	jrnl_comp_transaction_t *batch[1], *t;
 	unsigned int n = 0, i;
@@ -2879,4 +2946,15 @@ void jrnl_comp_jbd2_journal_barrier_flush_transaction(jrnl_comp_journal_t *journ
 	if (diag_enabled)
 		ji_emit(diag_ctx, JI_FLUSH, false, err);
 #endif
+}
+
+void jrnl_comp_jbd2_journal_barrier_flush_transaction(jrnl_comp_journal_t *journal)
+{
+	struct mutex *m = flush_lock_get(journal);
+
+	if (m)
+		mutex_lock(m);
+	__jrnl_comp_jbd2_barrier_flush_transaction(journal);
+	if (m)
+		mutex_unlock(m);
 }

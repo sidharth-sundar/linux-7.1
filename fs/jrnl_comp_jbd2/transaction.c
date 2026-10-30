@@ -18,6 +18,7 @@
 #include <linux/time.h>
 #include <linux/fs.h>
 #include <linux/jrnl_comp_jbd2.h>
+#include "flush_inline.h"
 #include "interval_diag.h"
 #include "subblock.h"
 #include <trace/events/jrnl_comp_cjfs.h>
@@ -1093,7 +1094,7 @@ retry:
 		spin_unlock(&jh->b_state_lock);
 		unlock_buffer(bh);
 		wake_up(&journal->j_wait_commit);
-		wake_up(&journal->j_wait_flush);
+		jrnl_comp_jbd2_wake_flush(journal);
 		ji_wait(journal, transaction->t_tid, JI_SLOT_WAIT, bh,
 				wait_event(journal->j_wait_done_flush,
 			!READ_ONCE(entry->b_next_transaction) ||
