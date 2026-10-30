@@ -101,13 +101,15 @@ EXPORT_SYMBOL(jrnl_comp_jbd2_journal_begin_ordered_truncate);
 EXPORT_SYMBOL(jrnl_comp_jbd2_inode_cache);
 
 /*
- * Development-only lazy-copy selector. Fixed for the module lifetime: every
- * journal captures the mode before its worker threads start. Never change a
- * mounted journal between direct-source and frozen-image submission policies.
- * Default remains the validated eager profile.
+ * Development-only lazy-copy selector. Every journal captures the mode once,
+ * when it is created and before its worker threads start; a mounted journal
+ * never changes between direct-source and frozen-image submission policies.
+ * Writable so a harness can change it between mounts without reloading the
+ * module (a reload changes timing for the next mounts). Default remains the
+ * validated eager profile.
  */
 static bool lazy_shadow_copy;
-module_param(lazy_shadow_copy, bool, 0400);
+module_param(lazy_shadow_copy, bool, 0644);
 MODULE_PARM_DESC(lazy_shadow_copy,
         "Use experimental lazy shadow copying (default off; full-block depth-one only)");
 
@@ -1928,7 +1930,7 @@ static jrnl_comp_journal_t *journal_init_common(struct block_device *bdev,
 	mutex_init(&journal->j_jrnl_comp_cjfs_config_mutex);
 	journal->j_jrnl_comp_cjfs_depth = journal->j_jrnl_comp_cjfs_pending_depth = 1;
 	journal->j_jrnl_comp_cjfs_eager =
-		journal->j_jrnl_comp_cjfs_pending_eager = !lazy_shadow_copy;
+		journal->j_jrnl_comp_cjfs_pending_eager = !READ_ONCE(lazy_shadow_copy);
 	journal->j_jrnl_comp_cjfs_generation = 1;
 	mutex_init(&journal->j_barrier);
 	mutex_init(&journal->j_checkpoint_mutex);
