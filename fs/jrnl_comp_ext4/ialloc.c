@@ -1097,7 +1097,8 @@ got_group:
 				goto out;
 			}
 			/* Shadow shards: a create belongs to its directory. */
-			if (jrnl_comp_jbd2_shard_shadow_enabled() && !handle->h_shard)
+			if (jrnl_comp_ext4_handle_valid(handle) &&
+			    jrnl_comp_jbd2_shard_shadow_enabled() && !handle->h_shard)
 				handle->h_shard = dir->i_ino;
 		}
 		BUFFER_TRACE(inode_bitmap_bh, "get_write_access");

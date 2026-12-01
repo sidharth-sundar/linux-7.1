@@ -146,7 +146,7 @@ jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode,
 	if (!IS_ERR(handle) && shard && !handle->h_shard)
 		handle->h_shard = shard;
 	/* A reserved handle (unwritten-extent conversion at I/O end) inherits it. */
-	if (!IS_ERR(handle) && handle->h_rsv_handle && !handle->h_rsv_handle->h_shard)
+	if (!IS_ERR(handle) && shard && handle->h_rsv_handle && !handle->h_rsv_handle->h_shard)
 		handle->h_rsv_handle->h_shard = handle->h_shard;
 	return handle;
 }

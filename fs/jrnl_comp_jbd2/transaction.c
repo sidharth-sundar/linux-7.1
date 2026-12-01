@@ -1666,8 +1666,9 @@ void jrnl_comp_jbd2_buffer_abort_trigger(struct jrnl_comp_journal_head *jh,
  * does not change. A hand-off is a dirty by another shard; it is coupled when
  * the previous dirtier's transaction has not committed yet (a per-directory
  * journal would merge or order the two), and coupled at 64 B or 256 B
- * granularity when the two shards' dirty units also overlap. The global
- * commit sequence stands in for the previous shard's own commit.
+ * granularity when the two shards' dirty units also overlap. The journal's
+ * durable sequence (j_flush_sequence) stands in for the previous shard's own
+ * commit.
  */
 static bool shard_shadow;
 module_param(shard_shadow, bool, 0644);
@@ -1745,7 +1746,8 @@ static void shard_shadow_account(jrnl_comp_handle_t *handle, struct jrnl_comp_jo
 	spin_lock(&jh->b_state_lock);
 	if (jh->b_shard && jh->b_shard != shard) {
 		atomic_long_inc(&shard_stats[SH_HANDOFFS]);
-		if (tid_gt(jh->b_shard_tid, READ_ONCE(journal->j_commit_sequence))) {
+		/* Durable, not merely handed to the flush stage (pipeline_commit). */
+		if (!jrnl_comp_jbd2_transaction_committed(journal, jh->b_shard_tid)) {
 			atomic_long_inc(&shard_stats[SH_COUPLED]);
 			if (jh->b_shard_mask & mask)
 				atomic_long_inc(&shard_stats[SH_COUPLED64]);
