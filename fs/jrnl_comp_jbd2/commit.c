@@ -1710,7 +1710,7 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 	bool reopen;
 	unsigned int inflight = 0;
 	struct buffer_head *onecommit = NULL;
-	bool had_ordered;
+	bool had_ordered, reopened = false;
 	jrnl_comp_tid_t handed_tid;
 	u64 handed_gen;
 	int inline_mode = READ_ONCE(jrnl_comp_jbd2_flush_inline);
@@ -1737,6 +1737,8 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 
 	/* Do we need to erase the effects of a prior jrnl_comp_jbd2_journal_flush? */
 	if (journal->j_flags & JRNL_COMP_JBD2_FLUSHED) {
+		/* This superblock write relies on the commit's preflush. */
+		reopened = true;
 		jrnl_comp_jbd2_debug(3, "super block updated\n");
 		mutex_lock_io(&journal->j_checkpoint_mutex);
 		/*
@@ -2236,7 +2238,7 @@ start_journal_io:
 	 * see t_skip_preflush and flush for itself.
 	 */
 	commit_transaction->t_skip_preflush = onecommit && READ_ONCE(selective_flush) &&
-		!commit_transaction->t_need_data_flush && !had_ordered &&
+		!commit_transaction->t_need_data_flush && !had_ordered && !reopened &&
 		!commit_transaction->t_update_tail && journal->j_fs_dev == journal->j_dev;
 	write_unlock(&journal->j_state_lock);
 
