@@ -1827,7 +1827,10 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 			entry->b_subblock_tid = transaction->t_tid;
 			entry->b_subblock_dirty = 0;
 		}
-		/* An invalid range marks the whole block rather than nothing. */
+		/*
+		 * Ranges were validated above; if the bitmap still cannot
+		 * represent one, log the whole block rather than nothing.
+		 */
 		if (jrnl_comp_jbd2_sb_mark(&entry->b_subblock_dirty, offset, length))
 			entry->b_subblock_dirty = ~0ULL;
 		jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, entry->b_triggers);
