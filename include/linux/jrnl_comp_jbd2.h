@@ -286,6 +286,13 @@ typedef struct journal_superblock_s
 #define JRNL_COMP_JBD2_FEATURE_INCOMPAT_FAST_COMMIT	0x00000020
 /* Private research format; deliberately rejected by unmodified readers. */
 #define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK		0x80000000U
+/*
+ * Private: the log may hold self-committing sub-block containers (type 7),
+ * whose transactions have no commit block. Readers that predate type 7, and
+ * sub-block readers built before this bit, must refuse such a journal rather
+ * than end recovery at the first type-7 block. Set and cleared with SUBBLOCK.
+ */
+#define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT	0x40000000U
 
 /* See "journal feature predicate functions" below */
 
@@ -298,7 +305,8 @@ typedef struct journal_superblock_s
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_CSUM_V2 | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_CSUM_V3 | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_FAST_COMMIT | \
-					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK)
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK | \
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT)
 
 #ifdef __KERNEL__
 
@@ -1521,6 +1529,7 @@ JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(csum2,		CSUM_V2)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(csum3,		CSUM_V3)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(fast_commit,	FAST_COMMIT)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock,	SUBBLOCK)
+JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_commit,	SUBBLOCK_COMMIT)
 
 /* Journal high priority write IO operation flags */
 #define JRNL_COMP_JBD2_JOURNAL_REQ_FLAGS		(REQ_META | REQ_SYNC | REQ_IDLE)

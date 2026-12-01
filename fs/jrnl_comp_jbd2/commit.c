@@ -199,6 +199,7 @@ static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
 
 	if (!t->t_subblock_granularity || !jh || !t->t_jrnl_comp_cjfs_eager ||
 	    !jrnl_comp_jbd2_has_feature_subblock(j) || !jrnl_comp_jbd2_has_feature_csum3(j) ||
+	    !jrnl_comp_jbd2_has_feature_subblock_commit(j) ||
 	    jrnl_comp_jbd2_has_feature_async_commit(j) || !jrnl_comp_jbd2_sb_size_valid(size))
 		return false;
 	/* Walk the whole circular list: every buffer must go into the container. */

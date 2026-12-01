@@ -2139,6 +2139,7 @@ static int journal_reset(jrnl_comp_journal_t *journal)
 	jrnl_comp_jbd2_clear_feature_fast_commit(journal);
 	/* Recovery consumed any compact log; new mounts default to full images. */
 	jrnl_comp_jbd2_clear_feature_subblock(journal);
+	jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
 
 	/*
 	 * As a special case, if the on-disk copy is already marked as needing
@@ -2297,6 +2298,7 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 	journal_superblock_t *sb = journal->j_superblock;
 	bool had_fast_commit = false;
 	bool had_subblock = false;
+	bool had_subblock_commit = false;
 
 	BUG_ON(!mutex_is_locked(&journal->j_checkpoint_mutex));
 	lock_buffer(journal->j_sb_buffer);
@@ -2324,12 +2326,18 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 		jrnl_comp_jbd2_clear_feature_subblock(journal);
 		had_subblock = true;
 	}
+	if (jrnl_comp_jbd2_has_feature_subblock_commit(journal)) {
+		jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
+		had_subblock_commit = true;
+	}
 	jrnl_comp_jbd2_write_superblock(journal, write_flags);
 
 	if (had_fast_commit)
 		jrnl_comp_jbd2_set_feature_fast_commit(journal);
 	if (had_subblock)
 		jrnl_comp_jbd2_set_feature_subblock(journal);
+	if (had_subblock_commit)
+		jrnl_comp_jbd2_set_feature_subblock_commit(journal);
 
 	/* Log is empty */
 	write_lock(&journal->j_state_lock);

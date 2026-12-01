@@ -769,6 +769,7 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 			continue;
 		case JRNL_COMP_JBD2_SB_COMMIT_TYPE:
 			if (!jrnl_comp_jbd2_has_feature_subblock(journal) ||
+			    !jrnl_comp_jbd2_has_feature_subblock_commit(journal) ||
 			    !jrnl_comp_jbd2_has_feature_csum3(journal)) {
 				err = -EFSCORRUPTED;
 				goto failed;

@@ -103,10 +103,13 @@ int jrnl_comp_jbd2_jrnl_comp_cjfs_reconfigure(jrnl_comp_journal_t *journal)
    * next commit persists the feature before using the empty journal.
    */
   lock_buffer(journal->j_sb_buffer);
-  if (journal->j_subblock_pending_granularity)
+  if (journal->j_subblock_pending_granularity) {
    jrnl_comp_jbd2_set_feature_subblock(journal);
-  else
+   jrnl_comp_jbd2_set_feature_subblock_commit(journal);
+  } else {
    jrnl_comp_jbd2_clear_feature_subblock(journal);
+   jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
+  }
   journal->j_subblock_granularity = journal->j_subblock_pending_granularity;
   unlock_buffer(journal->j_sb_buffer);
  }
