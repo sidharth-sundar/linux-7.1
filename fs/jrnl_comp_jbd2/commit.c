@@ -123,6 +123,22 @@ module_param(subblock_onecommit, bool, 0644);
 MODULE_PARM_DESC(subblock_onecommit,
 		 "Write a sub-block transaction that fits in one block as a self-committing container");
 /* Self-committing containers submitted, all journals (diagnostic, approximate). */
+/*
+ * Write a self-committing container with FUA only, without a cache flush
+ * before it, when nothing written outside the journal depends on that flush:
+ * no ordered data in the transaction, no fsync relying on the commit for its
+ * data (t_need_data_flush), no log-tail update in this commit, and the journal
+ * on the filesystem device. The container is the transaction's only log block,
+ * so no journal body has to be flushed ahead of it (FastCommit, ATC'24, 5.3).
+ */
+static bool selective_flush;
+module_param(selective_flush, bool, 0644);
+MODULE_PARM_DESC(selective_flush, "FUA-only single-block commit when no data or tail update depends on a flush");
+
+static unsigned long subblock_onecommit_fua;
+module_param(subblock_onecommit_fua, ulong, 0444);
+MODULE_PARM_DESC(subblock_onecommit_fua, "Self-committing containers written without a preceding cache flush");
+
 static unsigned long subblock_onecommits;
 module_param(subblock_onecommits, ulong, 0444);
 MODULE_PARM_DESC(subblock_onecommits, "Self-committing containers submitted since load");
@@ -428,8 +444,12 @@ static void journal_submit_subblock_commit(jrnl_comp_journal_t *journal,
 	set_buffer_uptodate(bh);
 	bh->b_end_io = journal_end_subblock_io;
 	journal->j_subblock_containers++;
-	if (journal->j_flags & JRNL_COMP_JBD2_BARRIER)
+	if ((journal->j_flags & JRNL_COMP_JBD2_BARRIER) && t->t_skip_preflush) {
+		write_flags |= REQ_FUA;
+		WRITE_ONCE(subblock_onecommit_fua, READ_ONCE(subblock_onecommit_fua) + 1);
+	} else if (journal->j_flags & JRNL_COMP_JBD2_BARRIER) {
 		write_flags |= REQ_PREFLUSH | REQ_FUA;
+	}
 	WRITE_ONCE(subblock_onecommits, READ_ONCE(subblock_onecommits) + 1);
 	trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, t->t_tid,
 		t->t_jrnl_comp_cjfs_generation, "subblock_onecommit", 1);
@@ -1725,6 +1745,7 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 	bool reopen;
 	unsigned int inflight = 0;
 	struct buffer_head *onecommit = NULL;
+	bool had_ordered;
 	int inline_mode = READ_ONCE(jrnl_comp_jbd2_flush_inline);
 	bool lone;
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
@@ -1988,6 +2009,7 @@ op_coalescing:
 	 * Now start flushing things to disk, in the order they appear
 	 * on the transaction lists.  Data blocks go first.
 	 */
+	had_ordered = !list_empty(&commit_transaction->t_inode_list);
 	err = journal_submit_data_buffers(journal, commit_transaction);
 	if (err)
 		jrnl_comp_jbd2_journal_abort(journal, err);
@@ -2241,6 +2263,14 @@ start_journal_io:
 	}
 	J_ASSERT(commit_transaction->t_state == T_COMMIT);
 	commit_transaction->t_state = T_COMMIT_DFLUSH;
+	/*
+	 * Decide here, under the write lock, so that a data-barrier query
+	 * (will_send_data_barrier) either already set t_need_data_flush or will
+	 * see t_skip_preflush and flush for itself.
+	 */
+	commit_transaction->t_skip_preflush = onecommit && READ_ONCE(selective_flush) &&
+		!commit_transaction->t_need_data_flush && !had_ordered &&
+		!commit_transaction->t_update_tail && journal->j_fs_dev == journal->j_dev;
 	write_unlock(&journal->j_state_lock);
 
 	/*

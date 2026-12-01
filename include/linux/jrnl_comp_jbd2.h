@@ -818,6 +818,15 @@ struct jrnl_comp_transaction_s
 	int			t_need_data_flush;
 
 	/*
+	 * The single-block commit record goes out with FUA only, without a
+	 * preceding cache flush (selective_flush). Decided under j_state_lock
+	 * (write) when the transaction enters T_COMMIT_DFLUSH; a data-barrier
+	 * query on a committing transaction then gets "no barrier" and the
+	 * caller flushes for itself. [j_state_lock]
+	 */
+	int			t_skip_preflush;
+
+	/*
 	 * These fields were the local variable jrnl_comp_jbd2_journal_commit_transaction
 	 * Once the jrnl_comp_jbd2_journal_commit_transaction is devided into two,
 	 * it is moved to here.

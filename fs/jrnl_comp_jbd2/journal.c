@@ -829,6 +829,15 @@ int jrnl_comp_jbd2_trans_will_send_data_barrier(jrnl_comp_journal_t *journal, jr
 	} else {
 		if (commit_trans->t_state >= T_COMMIT_JFLUSH)
 			goto out;
+		/* A FUA-only single-block commit sends no data barrier. */
+		if (commit_trans->t_skip_preflush)
+			goto out;
+		/*
+		 * Record the reliance: a commit that has not yet reached
+		 * T_COMMIT_DFLUSH reads this under the write lock and keeps
+		 * its flush.
+		 */
+		WRITE_ONCE(commit_trans->t_need_data_flush, 1);
 	}
 	ret = 1;
 out:
