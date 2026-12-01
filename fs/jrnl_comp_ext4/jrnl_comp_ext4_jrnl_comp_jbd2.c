@@ -89,12 +89,40 @@ static int jrnl_comp_ext4_journal_check_start(struct super_block *sb)
 	return 0;
 }
 
+/*
+ * Shadow per-directory shard of an operation on inode (shard_shadow): a
+ * directory is its own shard, anything else belongs to the directory of one
+ * of its names. 0 if unknown. Called before the handle starts.
+ */
+static u32 jrnl_comp_ext4_shard_of(struct inode *inode)
+{
+	struct dentry *d, *p;
+	u32 ino = 0;
+
+	if (S_ISDIR(inode->i_mode))
+		return inode->i_ino;
+	/* An unlinked inode being evicted has no name left: use the last one. */
+	d = d_find_any_alias(inode);
+	if (!d)
+		return READ_ONCE(JRNL_COMP_EXT4_I(inode)->i_shard_hint);
+	p = dget_parent(d);
+	if (d_really_is_positive(p))
+		ino = d_inode(p)->i_ino;
+	dput(p);
+	dput(d);
+	if (ino)
+		WRITE_ONCE(JRNL_COMP_EXT4_I(inode)->i_shard_hint, ino);
+	return ino;
+}
+
 jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode,
 				  struct super_block *sb, unsigned int line,
 				  int type, int blocks, int rsv_blocks,
 				  int revoke_creds)
 {
 	jrnl_comp_journal_t *journal;
+	jrnl_comp_handle_t *handle;
+	u32 shard;
 	int err;
 	if (inode)
 		trace_jrnl_comp_ext4_journal_start_inode(inode, blocks, rsv_blocks,
@@ -111,8 +139,16 @@ jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode,
 	journal = JRNL_COMP_EXT4_SB(sb)->s_journal;
 	if (!journal || (JRNL_COMP_EXT4_SB(sb)->s_mount_state & JRNL_COMP_EXT4_FC_REPLAY))
 		return jrnl_comp_ext4_get_nojournal();
-	return jrnl_comp_jbd2__journal_start(journal, blocks, rsv_blocks, revoke_creds,
+	shard = inode && jrnl_comp_jbd2_shard_shadow_enabled() ? jrnl_comp_ext4_shard_of(inode) : 0;
+	handle = jrnl_comp_jbd2__journal_start(journal, blocks, rsv_blocks, revoke_creds,
 				   GFP_NOFS, type, line);
+	/* A nested start keeps the outer operation's shard. */
+	if (!IS_ERR(handle) && shard && !handle->h_shard)
+		handle->h_shard = shard;
+	/* A reserved handle (unwritten-extent conversion at I/O end) inherits it. */
+	if (!IS_ERR(handle) && handle->h_rsv_handle && !handle->h_rsv_handle->h_shard)
+		handle->h_rsv_handle->h_shard = handle->h_shard;
+	return handle;
 }
 
 int __jrnl_comp_ext4_journal_stop(const char *where, unsigned int line, jrnl_comp_handle_t *handle)
@@ -363,7 +399,19 @@ int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int
 	set_buffer_prio(bh);
 	set_buffer_uptodate(bh);
 	if (jrnl_comp_ext4_handle_valid(handle)) {
+		u32 outer = handle->h_shard;
+		bool dirblock = inode && S_ISDIR(inode->i_mode) &&
+				jrnl_comp_jbd2_shard_shadow_enabled();
+
+		/* Shadow shards: a directory's own blocks belong to that directory. */
+		if (dirblock) {
+			if (outer && outer != inode->i_ino)
+				handle->h_shard_cross = 1;
+			handle->h_shard = inode->i_ino;
+		}
 		err = jrnl_comp_jbd2_journal_dirty_metadata_range(handle, bh, offset, length);
+		if (dirblock && outer)
+			handle->h_shard = outer;
 		/* Errors can only happen due to aborted journal or a nasty bug */
 		if (!is_handle_aborted(handle) && WARN_ON_ONCE(err)) {
 			jrnl_comp_ext4_journal_abort_handle(where, line, __func__, bh,

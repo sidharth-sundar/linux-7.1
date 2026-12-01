@@ -127,6 +127,16 @@ struct jrnl_comp_journal_head {
 	/* JRNL_COMP_CJFS-MVSP */
 	struct b_jh_entry *b_jh_entry[JRNL_COMP_CJFS_MAX_VERSIONS];
 	int b_ver_count;
+
+	/*
+	 * Shadow per-directory shard accounting (jrnl_comp_jbd2 parameter
+	 * shard_shadow): the shard of the last handle that dirtied this buffer,
+	 * that handle's transaction, and the 64-byte units dirtied by that shard
+	 * in that transaction. Diagnostic only. [b_state_lock]
+	 */
+	u32 b_shard;
+	jrnl_comp_tid_t b_shard_tid;
+	unsigned long long b_shard_mask;
 };
 
 /* JRNL_COMP_CJFS-MVSP */

@@ -1028,6 +1028,8 @@ enum {
  * fourth extended file system inode data in memory
  */
 struct jrnl_comp_ext4_inode_info {
+	/* Shadow shards: the directory last seen holding a name of this inode. */
+	u32	i_shard_hint;
 	__le32	i_data[15];	/* unconverted */
 	__u32	i_dtime;
 	jrnl_comp_ext4_fsblk_t	i_file_acl;

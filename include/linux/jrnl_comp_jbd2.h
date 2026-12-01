@@ -534,6 +534,15 @@ struct jrnl_comp_jbd2_journal_handle
 	unsigned int		h_requested_credits;
 
 	unsigned int		saved_alloc_context;
+
+	/*
+	 * Shadow per-directory shard (shard_shadow): the directory inode this
+	 * handle would be admitted to by a per-directory journal, 0 if unknown;
+	 * h_shard_cross is set once the handle dirtied a second directory.
+	 * Set by the filesystem; diagnostic only.
+	 */
+	u32			h_shard;
+	unsigned int		h_shard_cross:	1;
 };
 
 
@@ -1635,6 +1644,8 @@ struct jrnl_comp_jbd2_buffer_trigger_type {
 	unsigned int t_frozen_offset;
 	unsigned int t_frozen_length;
 };
+
+extern bool jrnl_comp_jbd2_shard_shadow_enabled(void);
 
 extern void jrnl_comp_jbd2_buffer_frozen_trigger(struct jrnl_comp_journal_head *jh,
 				       void *mapped_data,

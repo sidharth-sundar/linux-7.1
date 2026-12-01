@@ -1096,6 +1096,9 @@ got_group:
 				jrnl_comp_ext4_std_error(sb, err);
 				goto out;
 			}
+			/* Shadow shards: a create belongs to its directory. */
+			if (jrnl_comp_jbd2_shard_shadow_enabled() && !handle->h_shard)
+				handle->h_shard = dir->i_ino;
 		}
 		BUFFER_TRACE(inode_bitmap_bh, "get_write_access");
 		err = jrnl_comp_ext4_journal_get_write_access(handle, sb, inode_bitmap_bh,

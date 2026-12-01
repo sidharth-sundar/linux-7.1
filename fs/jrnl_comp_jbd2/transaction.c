@@ -1659,6 +1659,111 @@ void jrnl_comp_jbd2_buffer_abort_trigger(struct jrnl_comp_journal_head *jh,
  * buffer: that only gets done when the old transaction finally
  * completes its commit.
  */
+/*
+ * Shadow per-directory shard accounting. With shard_shadow set, every dirty
+ * of a handle that carries a directory shard (h_shard, set by the
+ * filesystem) is compared with the buffer's last dirtier. Commit behaviour
+ * does not change. A hand-off is a dirty by another shard; it is coupled when
+ * the previous dirtier's transaction has not committed yet (a per-directory
+ * journal would merge or order the two), and coupled at 64 B or 256 B
+ * granularity when the two shards' dirty units also overlap. The global
+ * commit sequence stands in for the previous shard's own commit.
+ */
+static bool shard_shadow;
+module_param(shard_shadow, bool, 0644);
+MODULE_PARM_DESC(shard_shadow, "Count per-directory shard hand-offs of journaled buffers (diagnostic)");
+
+enum { SH_DIRTIES, SH_UNKNOWN, SH_CROSS, SH_HANDOFFS, SH_COUPLED, SH_COUPLED64, SH_COUPLED256, SH_NR };
+static atomic_long_t shard_stats[SH_NR];
+#define SH_TYPES 16	/* handle types (h_type), for dirties of handles without a shard */
+static atomic_long_t shard_unknown_type[SH_TYPES];
+
+static int shard_stats_get(char *buf, const struct kernel_param *kp)
+{
+	return sysfs_emit(buf, "dirties %ld unknown %ld cross_dir %ld handoffs %ld coupled %ld coupled64 %ld coupled256 %ld\n",
+		atomic_long_read(&shard_stats[SH_DIRTIES]), atomic_long_read(&shard_stats[SH_UNKNOWN]),
+		atomic_long_read(&shard_stats[SH_CROSS]), atomic_long_read(&shard_stats[SH_HANDOFFS]),
+		atomic_long_read(&shard_stats[SH_COUPLED]), atomic_long_read(&shard_stats[SH_COUPLED64]),
+		atomic_long_read(&shard_stats[SH_COUPLED256]));
+}
+
+static int shard_unknown_get(char *buf, const struct kernel_param *kp)
+{
+	int i, n = 0;
+
+	for (i = 0; i < SH_TYPES; i++)
+		n += sysfs_emit_at(buf, n, "%s%ld", i ? " " : "", atomic_long_read(&shard_unknown_type[i]));
+	return n + sysfs_emit_at(buf, n, "\n");
+}
+
+static const struct kernel_param_ops shard_unknown_ops = { .get = shard_unknown_get };
+module_param_cb(shard_unknown_by_type, &shard_unknown_ops, NULL, 0444);
+MODULE_PARM_DESC(shard_unknown_by_type, "Dirties of handles without a shard, by handle type 0..15");
+
+static int shard_stats_set(const char *val, const struct kernel_param *kp)
+{
+	int i;
+
+	for (i = 0; i < SH_NR; i++)
+		atomic_long_set(&shard_stats[i], 0);
+	for (i = 0; i < SH_TYPES; i++)
+		atomic_long_set(&shard_unknown_type[i], 0);
+	return 0;
+}
+
+static const struct kernel_param_ops shard_stats_ops = {
+	.get = shard_stats_get,
+	.set = shard_stats_set,	/* any write resets */
+};
+module_param_cb(shard_stats, &shard_stats_ops, NULL, 0644);
+MODULE_PARM_DESC(shard_stats, "Shadow shard counters; write anything to reset");
+
+bool jrnl_comp_jbd2_shard_shadow_enabled(void)
+{
+	return READ_ONCE(shard_shadow);
+}
+EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_shard_shadow_enabled);
+
+static void shard_shadow_account(jrnl_comp_handle_t *handle, struct jrnl_comp_journal_head *jh,
+				 jrnl_comp_transaction_t *transaction, unsigned int offset,
+				 unsigned int length)
+{
+	jrnl_comp_journal_t *journal = transaction->t_journal;
+	unsigned long long mask = 0;
+	u32 shard = handle->h_shard;
+
+	if (!shard) {
+		atomic_long_inc(&shard_stats[SH_UNKNOWN]);
+		atomic_long_inc(&shard_unknown_type[min_t(unsigned int, handle->h_type, SH_TYPES - 1)]);
+		return;
+	}
+	if (jrnl_comp_jbd2_sb_mark(&mask, offset, length))
+		mask = ~0ULL;
+	atomic_long_inc(&shard_stats[SH_DIRTIES]);
+	if (handle->h_shard_cross)
+		atomic_long_inc(&shard_stats[SH_CROSS]);
+	spin_lock(&jh->b_state_lock);
+	if (jh->b_shard && jh->b_shard != shard) {
+		atomic_long_inc(&shard_stats[SH_HANDOFFS]);
+		if (tid_gt(jh->b_shard_tid, READ_ONCE(journal->j_commit_sequence))) {
+			atomic_long_inc(&shard_stats[SH_COUPLED]);
+			if (jh->b_shard_mask & mask)
+				atomic_long_inc(&shard_stats[SH_COUPLED64]);
+			if (jrnl_comp_jbd2_sb_expand(jh->b_shard_mask, 256) &
+			    jrnl_comp_jbd2_sb_expand(mask, 256))
+				atomic_long_inc(&shard_stats[SH_COUPLED256]);
+		}
+	}
+	if (jh->b_shard == shard && jh->b_shard_tid == transaction->t_tid) {
+		jh->b_shard_mask |= mask;
+	} else {
+		jh->b_shard = shard;
+		jh->b_shard_tid = transaction->t_tid;
+		jh->b_shard_mask = mask;
+	}
+	spin_unlock(&jh->b_state_lock);
+}
+
 static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, struct buffer_head *bh,
 				       unsigned int offset, unsigned int length)
 {
@@ -1728,6 +1833,8 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 		jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, entry->b_triggers);
 		spin_unlock(&jh->b_state_lock);
 	}
+	if (READ_ONCE(shard_shadow))
+		shard_shadow_account(handle, jh, transaction, offset, length);
 	if (jh->b_jh_entry[ver_tid]->b_modified == 1) {
 		/* If it's in our transaction it must be in BJ_Metadata list. */
 		if (data_race(jh->b_jh_entry[ver_tid]->b_transaction == transaction &&
