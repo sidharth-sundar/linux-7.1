@@ -4366,6 +4366,13 @@ static void jrnl_comp_ext4_setup_csum_trigger(struct super_block *sb,
 
 	sbi->s_journal_triggers[type].sb = sb;
 	sbi->s_journal_triggers[type].tr_triggers.t_frozen = trigger;
+	/* The orphan-file trigger writes only the block tail's checksum. */
+	if (type == JRNL_COMP_EXT4_JTR_ORPHAN_FILE) {
+		sbi->s_journal_triggers[type].tr_triggers.t_frozen_offset =
+			sb->s_blocksize - sizeof(struct jrnl_comp_ext4_orphan_block_tail) +
+			offsetof(struct jrnl_comp_ext4_orphan_block_tail, ob_checksum);
+		sbi->s_journal_triggers[type].tr_triggers.t_frozen_length = sizeof(__le32);
+	}
 }
 
 static void jrnl_comp_ext4_free_sbi(struct jrnl_comp_ext4_sb_info *sbi)

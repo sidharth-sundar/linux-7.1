@@ -155,8 +155,9 @@ static unsigned long long journal_subblock_mask(jrnl_comp_transaction_t *t,
 	*next = entry->b_tnext;
 	mask = entry->b_subblock_tid == t->t_tid ?
 		entry->b_subblock_dirty : ~0ULL;
-	if (entry->b_triggers || entry->b_frozen_triggers)
-		mask = ~0ULL;
+	/* The packed image is taken after the trigger: add the bytes it writes. */
+	jrnl_comp_jbd2_sb_mark_trigger(&mask, entry->b_triggers);
+	jrnl_comp_jbd2_sb_mark_trigger(&mask, entry->b_frozen_triggers);
 	spin_unlock(&jh->b_state_lock);
 	mask = jrnl_comp_jbd2_sb_expand(mask, t->t_subblock_granularity);
 	if (!mask || mask == ~0ULL || jrnl_comp_jh2bh(jh)->b_size != size)

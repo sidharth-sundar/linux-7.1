@@ -19,7 +19,7 @@
 #include <linux/fs.h>
 #include <linux/jrnl_comp_jbd2.h>
 #include "interval_diag.h"
-#include "subblock_format.h"
+#include "subblock.h"
 #include <trace/events/jrnl_comp_cjfs.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
@@ -1610,8 +1610,7 @@ void jrnl_comp_jbd2_journal_set_triggers(struct buffer_head *bh,
 		    entry->b_jlist == BJ_Shadow)
 			continue;
 		entry->b_triggers = type;
-		if (type)
-			entry->b_subblock_dirty = ~0ULL;
+		jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, type);
 	}
 	spin_unlock(&jh->b_state_lock);
 	jrnl_comp_jbd2_journal_put_journal_head(jh);
@@ -1723,10 +1722,10 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 			entry->b_subblock_tid = transaction->t_tid;
 			entry->b_subblock_dirty = 0;
 		}
-		if (entry->b_triggers)
+		/* An invalid range marks the whole block rather than nothing. */
+		if (jrnl_comp_jbd2_sb_mark(&entry->b_subblock_dirty, offset, length))
 			entry->b_subblock_dirty = ~0ULL;
-		else
-			jrnl_comp_jbd2_sb_mark(&entry->b_subblock_dirty, offset, length);
+		jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, entry->b_triggers);
 		spin_unlock(&jh->b_state_lock);
 	}
 	if (jh->b_jh_entry[ver_tid]->b_modified == 1) {

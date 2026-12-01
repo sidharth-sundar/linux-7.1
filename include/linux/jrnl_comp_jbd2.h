@@ -1626,6 +1626,14 @@ struct jrnl_comp_jbd2_buffer_trigger_type {
 	 */
 	void (*t_abort)(struct jrnl_comp_jbd2_buffer_trigger_type *type,
 			struct buffer_head *bh);
+
+	/*
+	 * Bytes t_frozen may write into the frozen image. Sub-block logging
+	 * logs them with the caller's ranges. Zero length: unknown, so a
+	 * buffer with this trigger is logged as a full image.
+	 */
+	unsigned int t_frozen_offset;
+	unsigned int t_frozen_length;
 };
 
 extern void jrnl_comp_jbd2_buffer_frozen_trigger(struct jrnl_comp_journal_head *jh,

@@ -83,7 +83,9 @@ static int jrnl_comp_ext4_orphan_file_add(jrnl_comp_handle_t *handle, struct ino
 	JRNL_COMP_EXT4_I(inode)->i_orphan_idx = i * inodes_per_ob + j;
 	jrnl_comp_ext4_set_inode_state(inode, JRNL_COMP_EXT4_STATE_ORPHAN_FILE);
 
-	return jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, oi->of_binfo[i].ob_bh);
+	/* Only the slot changed; the commit trigger adds the checksum tail. */
+	return jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, oi->of_binfo[i].ob_bh,
+						j * sizeof(__le32), sizeof(__le32));
 }
 
 /*
@@ -210,7 +212,8 @@ static int jrnl_comp_ext4_orphan_file_del(jrnl_comp_handle_t *handle, struct ino
 	bdata = (__le32 *)(oi->of_binfo[blk].ob_bh->b_data);
 	bdata[off] = 0;
 	atomic_inc(&oi->of_binfo[blk].ob_free_entries);
-	ret = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, oi->of_binfo[blk].ob_bh);
+	ret = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, oi->of_binfo[blk].ob_bh,
+					       off * sizeof(__le32), sizeof(__le32));
 out:
 	jrnl_comp_ext4_clear_inode_state(inode, JRNL_COMP_EXT4_STATE_ORPHAN_FILE);
 	INIT_LIST_HEAD(&JRNL_COMP_EXT4_I(inode)->i_orphan);
