@@ -262,15 +262,20 @@ loop:
 
 		jrnl_comp_jbd2_debug(1, "OK, requests differ\n");
 		write_unlock(&journal->j_state_lock);
-		timer_delete_sync(&journal->j_commit_timer);
 
-		/* An inline (fsync caller) commit may have run meanwhile: re-check. */
+		/*
+		 * An inline (fsync caller) commit may have run meanwhile: re-check
+		 * under the mutex, and only then delete the timer, which by now may
+		 * belong to the next transaction.
+		 */
 		mutex_lock(&journal->j_commit_run_mutex);
 		read_lock(&journal->j_state_lock);
 		pending = journal->j_commit_sequence != journal->j_commit_request;
 		read_unlock(&journal->j_state_lock);
-		if (pending)
+		if (pending) {
+			timer_delete_sync(&journal->j_commit_timer);
 			jrnl_comp_jbd2_journal_barrier_commit_transaction(journal);
+		}
 		mutex_unlock(&journal->j_commit_run_mutex);
 
 		jrnl_comp_jbd2_wake_flush(journal);
