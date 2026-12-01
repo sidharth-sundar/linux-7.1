@@ -258,11 +258,20 @@ loop:
 		journal->j_commit_sequence, journal->j_commit_request);
 
 	if (journal->j_commit_sequence != journal->j_commit_request) {
+		bool pending;
+
 		jrnl_comp_jbd2_debug(1, "OK, requests differ\n");
 		write_unlock(&journal->j_state_lock);
 		timer_delete_sync(&journal->j_commit_timer);
 
-		jrnl_comp_jbd2_journal_barrier_commit_transaction(journal);
+		/* An inline (fsync caller) commit may have run meanwhile: re-check. */
+		mutex_lock(&journal->j_commit_run_mutex);
+		read_lock(&journal->j_state_lock);
+		pending = journal->j_commit_sequence != journal->j_commit_request;
+		read_unlock(&journal->j_state_lock);
+		if (pending)
+			jrnl_comp_jbd2_journal_barrier_commit_transaction(journal);
+		mutex_unlock(&journal->j_commit_run_mutex);
 
 		jrnl_comp_jbd2_wake_flush(journal);
 
@@ -678,6 +687,54 @@ int jrnl_comp_jbd2_log_start_commit(jrnl_comp_journal_t *journal, jrnl_comp_tid_
  *           0 if nothing to commit,
  *           1 if transaction was successfully committed.
  */
+/*
+ * Inline commit (FastCommit, ATC'24, 5.4): an fsync caller whose transaction
+ * is the running one, with nothing committing, flushing or requested, runs the
+ * commit stage itself instead of waking kjournald2 and sleeping. With
+ * flush_inline the flush stage then also runs here, so the whole commit stays
+ * on the caller's thread. kjournald2 and inline callers are serialized by
+ * j_commit_run_mutex; a caller that cannot take it uses the normal path.
+ */
+static bool inline_commit;
+module_param(inline_commit, bool, 0644);
+MODULE_PARM_DESC(inline_commit, "Commit an fsync caller's lone running transaction on the caller's thread");
+
+static unsigned long inline_commits;
+module_param(inline_commits, ulong, 0444);
+MODULE_PARM_DESC(inline_commits, "Commits run on an fsync caller's thread since load");
+
+static bool jrnl_comp_jbd2_try_inline_commit(jrnl_comp_journal_t *journal, jrnl_comp_tid_t tid)
+{
+	unsigned int nofs;
+	bool ok;
+
+	if (!READ_ONCE(inline_commit) || jrnl_comp_journal_current_handle() ||
+	    current == journal->j_task)
+		return false;
+	if (!mutex_trylock(&journal->j_commit_run_mutex))
+		return false;
+	write_lock(&journal->j_state_lock);
+	ok = !(journal->j_flags & JRNL_COMP_JBD2_UNMOUNT) && !is_journal_aborted(journal) &&
+	     journal->j_running_transaction && journal->j_running_transaction->t_tid == tid &&
+	     !journal->j_committing_transaction && !journal->j_flushing_transactions &&
+	     journal->j_commit_sequence == journal->j_commit_request;
+	if (ok)
+		journal->j_commit_request = tid;
+	write_unlock(&journal->j_state_lock);
+	if (ok) {
+		/* As kjournald2: the next transaction re-arms the commit timer. */
+		timer_delete_sync(&journal->j_commit_timer);
+		nofs = memalloc_nofs_save();
+		jrnl_comp_jbd2_journal_barrier_commit_transaction(journal);
+		memalloc_nofs_restore(nofs);
+		WRITE_ONCE(inline_commits, READ_ONCE(inline_commits) + 1);
+	}
+	mutex_unlock(&journal->j_commit_run_mutex);
+	if (ok)
+		jrnl_comp_jbd2_wake_flush(journal);
+	return ok;
+}
+
 static int __jrnl_comp_jbd2_journal_force_commit(jrnl_comp_journal_t *journal)
 {
 	jrnl_comp_transaction_t *transaction = NULL;
@@ -704,7 +761,7 @@ static int __jrnl_comp_jbd2_journal_force_commit(jrnl_comp_journal_t *journal)
 	}
 	tid = transaction->t_tid;
 	read_unlock(&journal->j_state_lock);
-	if (need_to_start)
+	if (need_to_start && !jrnl_comp_jbd2_try_inline_commit(journal, tid))
 		jrnl_comp_jbd2_log_start_commit(journal, tid);
 	ret = jrnl_comp_jbd2_log_wait_commit(journal, tid);
 	if (!ret)
@@ -996,7 +1053,8 @@ int jrnl_comp_jbd2_complete_transaction(jrnl_comp_journal_t *journal, jrnl_comp_
 		if (journal->j_commit_request != tid) {
 			/* transaction not yet started, so request it */
 			read_unlock(&journal->j_state_lock);
-			jrnl_comp_jbd2_log_start_commit(journal, tid);
+			if (!jrnl_comp_jbd2_try_inline_commit(journal, tid))
+				jrnl_comp_jbd2_log_start_commit(journal, tid);
 			goto wait_commit;
 		}
 	} else if (!(journal->j_committing_transaction &&
@@ -1940,6 +1998,7 @@ static jrnl_comp_journal_t *journal_init_common(struct block_device *bdev,
 	journal->j_jrnl_comp_cjfs_generation = 1;
 	mutex_init(&journal->j_barrier);
 	mutex_init(&journal->j_checkpoint_mutex);
+	mutex_init(&journal->j_commit_run_mutex);
 	spin_lock_init(&journal->j_revoke_lock);
 	spin_lock_init(&journal->j_list_lock);
 	spin_lock_init(&journal->j_history_lock);

@@ -1017,6 +1017,12 @@ struct jrnl_comp_journal_s
 	 */
 	struct mutex		j_checkpoint_mutex;
 
+	/*
+	 * Serializes running the commit stage between kjournald2 and an fsync
+	 * caller that commits its own transaction (inline_commit).
+	 */
+	struct mutex		j_commit_run_mutex;
+
 	/**
 	 * @j_chkpt_bhs:
 	 *
