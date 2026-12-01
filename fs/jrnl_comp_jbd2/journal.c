@@ -336,7 +336,6 @@ end_loop:
  *    known as checkpointing, and this thread is responsible for that job.
  */
 
-extern void jrnl_comp_jbd2_flush_lock_put(jrnl_comp_journal_t *journal);
 
 static int kjournald2flush(void *arg)
 {

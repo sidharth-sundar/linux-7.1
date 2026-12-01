@@ -15,6 +15,7 @@
 #include <linux/jrnl_comp_jbd2.h>
 #include "interval_diag.h"
 #include "subblock.h"
+#include "flush_inline.h"
 #include <trace/events/jrnl_comp_cjfs.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
