@@ -1023,6 +1023,9 @@ struct jrnl_comp_journal_s
 	 */
 	struct mutex		j_commit_run_mutex;
 
+	/* Serializes the flush stage: kjournald2flush vs flush_inline on the commit side. */
+	struct mutex		j_flush_run_mutex;
+
 	/**
 	 * @j_chkpt_bhs:
 	 *

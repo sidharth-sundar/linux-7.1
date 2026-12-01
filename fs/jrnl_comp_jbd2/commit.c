@@ -68,45 +68,10 @@ int jrnl_comp_jbd2_flush_inline;
 module_param_named(flush_inline, jrnl_comp_jbd2_flush_inline, int, 0644);
 MODULE_PARM_DESC(flush_inline, "Flush stage on the commit thread: 0 off, 1 serial when alone, 2 also pipelined, 3 always (one thread)");
 
-#define FLUSH_LOCKS 64
-static struct {
-	jrnl_comp_journal_t *j;
-	struct mutex m;
-} flush_lock[FLUSH_LOCKS];
-static DEFINE_SPINLOCK(flush_lock_tbl);
-
+/* The flush stage is serialized per journal (commit thread inline vs kjournald2flush). */
 static struct mutex *flush_lock_get(jrnl_comp_journal_t *journal)
 {
-	struct mutex *m = NULL;
-	int i;
-
-	spin_lock(&flush_lock_tbl);
-	for (i = 0; i < FLUSH_LOCKS; i++)
-		if (flush_lock[i].j == journal) {
-			m = &flush_lock[i].m;
-			goto out;
-		}
-	for (i = 0; i < FLUSH_LOCKS; i++)
-		if (!flush_lock[i].j) {
-			flush_lock[i].j = journal;
-			mutex_init(&flush_lock[i].m);
-			m = &flush_lock[i].m;
-			break;
-		}
-out:
-	spin_unlock(&flush_lock_tbl);
-	return m;
-}
-
-void jrnl_comp_jbd2_flush_lock_put(jrnl_comp_journal_t *journal)
-{
-	int i;
-
-	spin_lock(&flush_lock_tbl);
-	for (i = 0; i < FLUSH_LOCKS; i++)
-		if (flush_lock[i].j == journal)
-			flush_lock[i].j = NULL;
-	spin_unlock(&flush_lock_tbl);
+	return &journal->j_flush_run_mutex;
 }
 MODULE_PARM_DESC(pipeline_commit,
 		 "Start the next commit without waiting for the previous commit record");
@@ -1746,6 +1711,8 @@ void jrnl_comp_jbd2_journal_barrier_commit_transaction(jrnl_comp_journal_t *jour
 	unsigned int inflight = 0;
 	struct buffer_head *onecommit = NULL;
 	bool had_ordered;
+	jrnl_comp_tid_t handed_tid;
+	u64 handed_gen;
 	int inline_mode = READ_ONCE(jrnl_comp_jbd2_flush_inline);
 	bool lone;
 #ifdef CONFIG_JRNL_COMP_JBD2_INTERVAL_DIAG
@@ -2459,11 +2426,13 @@ start_journal_io:
 	journal->j_commit_sequence = commit_transaction->t_tid;
 	journal->j_committing_transaction = NULL;
 	lone = inflight == 1 && !tid_gt(journal->j_commit_request, commit_transaction->t_tid);
+	/* After the unlock the flush side may retire and free the transaction. */
+	handed_tid = commit_transaction->t_tid;
+	handed_gen = commit_transaction->t_jrnl_comp_cjfs_generation;
 	write_unlock(&journal->j_state_lock);
-	if ((inline_mode >= 3 || (lone && inline_mode >= (pipelined ? 2 : 1))) &&
-	    flush_lock_get(journal)) {
-		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, commit_transaction->t_tid,
-			commit_transaction->t_jrnl_comp_cjfs_generation, "flush_inline", inflight);
+	if (inline_mode >= 3 || (lone && inline_mode >= (pipelined ? 2 : 1))) {
+		trace_jrnl_comp_cjfs_event(journal->j_fs_dev->bd_dev, handed_tid, handed_gen,
+			"flush_inline", inflight);
 		do
 			jrnl_comp_jbd2_journal_barrier_flush_transaction(journal);
 		while (inline_mode >= 3 && READ_ONCE(journal->j_flushing_transactions));
@@ -2983,9 +2952,7 @@ void jrnl_comp_jbd2_journal_barrier_flush_transaction(jrnl_comp_journal_t *journ
 {
 	struct mutex *m = flush_lock_get(journal);
 
-	if (m)
-		mutex_lock(m);
+	mutex_lock(m);
 	__jrnl_comp_jbd2_barrier_flush_transaction(journal);
-	if (m)
-		mutex_unlock(m);
+	mutex_unlock(m);
 }

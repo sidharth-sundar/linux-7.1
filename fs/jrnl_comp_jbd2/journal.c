@@ -365,7 +365,6 @@ static int kjournald2flush(void *arg)
 		if (READ_ONCE(journal->j_flags) & JRNL_COMP_JBD2_UNMOUNT)
 			break;
 	}
-	jrnl_comp_jbd2_flush_lock_put(journal);
 	write_lock(&journal->j_state_lock);
 	journal->j_task_flush = NULL;
 	write_unlock(&journal->j_state_lock);
@@ -1999,6 +1998,7 @@ static jrnl_comp_journal_t *journal_init_common(struct block_device *bdev,
 	mutex_init(&journal->j_barrier);
 	mutex_init(&journal->j_checkpoint_mutex);
 	mutex_init(&journal->j_commit_run_mutex);
+	mutex_init(&journal->j_flush_run_mutex);
 	spin_lock_init(&journal->j_revoke_lock);
 	spin_lock_init(&journal->j_list_lock);
 	spin_lock_init(&journal->j_history_lock);
