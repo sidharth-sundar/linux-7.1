@@ -430,9 +430,12 @@ static int jrnl_comp_ext4_handle_dirty_dirblock_range(jrnl_comp_handle_t *handle
 					    bh->b_size - tail, tail);
 }
 
-/* Offset of the entry that ends at target (0 if target is the first). */
-static unsigned int dirent_prev_offset(struct buffer_head *bh, unsigned int blocksize,
-				       unsigned int target)
+/*
+ * Offset of the entry that ends at target, which must not be the first entry;
+ * -1 if the walk from the start of the block does not land on target.
+ */
+static int dirent_prev_offset(struct buffer_head *bh, unsigned int blocksize,
+			      unsigned int target)
 {
 	unsigned int off = 0, prev = 0, rlen;
 
@@ -441,11 +444,19 @@ static unsigned int dirent_prev_offset(struct buffer_head *bh, unsigned int bloc
 			((struct jrnl_comp_ext4_dir_entry_2 *)(bh->b_data + off))->rec_len,
 			blocksize);
 		if (!rlen)
-			return 0;
+			return -1;
 		prev = off;
 		off += rlen;
 	}
-	return off == target ? prev : 0;
+	return off == target && target ? prev : -1;
+}
+
+/* Bytes of a live entry that hold data: header, name and any hash, not its slack. */
+static unsigned int dirent_used_len(struct inode *dir, struct jrnl_comp_ext4_dir_entry_2 *de,
+				    unsigned int blocksize)
+{
+	return min(jrnl_comp_ext4_dir_rec_len(de->name_len, dir),
+		   jrnl_comp_ext4_rec_len_from_disk(de->rec_len, blocksize));
 }
 
 static struct dx_countlimit *get_dx_countlimit(struct inode *inode,
@@ -2745,15 +2756,17 @@ int jrnl_comp_ext4_generic_delete_entry(struct inode *dir,
 							       blocksize),
 					blocksize);
 
-				/* wipe entire dir_entry */
-				memset(de, 0, jrnl_comp_ext4_rec_len_from_disk(de->rec_len,
-								blocksize));
+				/*
+				 * Wipe the entry's header, name and hash. Its
+				 * slack was free space before and is left as is,
+				 * so a sub-block log of the deletion stays small.
+				 */
+				memset(de, 0, dirent_used_len(dir, de, blocksize));
 			} else {
 				/* wipe dir_entry excluding the rec_len field */
 				de->inode = 0;
 				memset(&de->name_len, 0,
-					jrnl_comp_ext4_rec_len_from_disk(de->rec_len,
-								blocksize) -
+					dirent_used_len(dir, de, blocksize) -
 					offsetof(struct jrnl_comp_ext4_dir_entry_2,
 								name_len));
 			}
@@ -2773,8 +2786,8 @@ static int jrnl_comp_ext4_delete_entry(jrnl_comp_handle_t *handle,
 			     struct jrnl_comp_ext4_dir_entry_2 *de_del,
 			     struct buffer_head *bh)
 {
-	int err, csum_size = 0;
-	unsigned int blocksize = dir->i_sb->s_blocksize, offset, end;
+	int err, csum_size = 0, prev = -1;
+	unsigned int blocksize = dir->i_sb->s_blocksize, offset, used;
 
 	if (jrnl_comp_ext4_has_inline_data(dir)) {
 		int has_inline_data = 1;
@@ -2793,18 +2806,32 @@ static int jrnl_comp_ext4_delete_entry(jrnl_comp_handle_t *handle,
 	if (unlikely(err))
 		goto out;
 
-	/* Deletion rewrites de_del and the rec_len of the entry before it. */
+	/*
+	 * Deletion wipes de_del's header, name and hash, and either merges it
+	 * into the previous entry (that entry's rec_len) or, as the first
+	 * entry, keeps its rec_len. A walk that does not land on de_del logs
+	 * the whole block.
+	 */
 	offset = (char *)de_del - bh->b_data;
-	end = offset + jrnl_comp_ext4_rec_len_from_disk(de_del->rec_len, blocksize);
-	offset = dirent_prev_offset(bh, blocksize, offset);
+	used = dirent_used_len(dir, de_del, blocksize);
+	if (offset)
+		prev = dirent_prev_offset(bh, blocksize, offset);
 	err = jrnl_comp_ext4_generic_delete_entry(dir, de_del, bh, bh->b_data,
 					dir->i_sb->s_blocksize, csum_size);
 	if (err)
 		goto out;
 
 	BUFFER_TRACE(bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, dir, bh, offset,
-					       min(end, blocksize) - offset);
+	if (offset && prev < 0) {
+		err = jrnl_comp_ext4_handle_dirty_dirblock(handle, dir, bh);
+	} else {
+		err = prev < 0 ? 0 : jrnl_comp_ext4_handle_dirty_metadata_range(handle, dir, bh,
+			prev + offsetof(struct jrnl_comp_ext4_dir_entry_2, rec_len),
+			sizeof(de_del->rec_len));
+		if (!err)
+			err = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, dir, bh,
+							       offset, used);
+	}
 	if (unlikely(err))
 		goto out;
 
@@ -3695,8 +3722,11 @@ static int jrnl_comp_ext4_rename_dir_finish(jrnl_comp_handle_t *handle, struct j
 							   ent->inode,
 							   ent->dir_bh);
 		} else {
-			retval = jrnl_comp_ext4_handle_dirty_dirblock(handle, ent->inode,
-							    ent->dir_bh);
+			/* Only the ".." entry's inode number changed. */
+			retval = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, ent->inode,
+					ent->dir_bh,
+					(char *)ent->parent_de - ent->dir_bh->b_data,
+					sizeof(ent->parent_de->inode));
 		}
 	} else {
 		retval = jrnl_comp_ext4_mark_inode_dirty(handle, ent->inode);
@@ -3726,7 +3756,10 @@ static int jrnl_comp_ext4_setent(jrnl_comp_handle_t *handle, struct jrnl_comp_ex
 	retval = jrnl_comp_ext4_mark_inode_dirty(handle, ent->dir);
 	BUFFER_TRACE(ent->bh, "call jrnl_comp_ext4_handle_dirty_metadata");
 	if (!ent->inlined) {
-		retval2 = jrnl_comp_ext4_handle_dirty_dirblock(handle, ent->dir, ent->bh);
+		/* Only the entry's inode and file type changed (its header). */
+		retval2 = jrnl_comp_ext4_handle_dirty_dirblock_range(handle, ent->dir, ent->bh,
+				(char *)ent->de - ent->bh->b_data,
+				offsetof(struct jrnl_comp_ext4_dir_entry_2, name));
 		if (unlikely(retval2)) {
 			jrnl_comp_ext4_std_error(ent->dir->i_sb, retval2);
 			return retval2;
