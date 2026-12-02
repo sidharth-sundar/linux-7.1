@@ -69,6 +69,8 @@ EXPORT_SYMBOL(jrnl_comp_jbd2_journal_get_undo_access);
 EXPORT_SYMBOL(jrnl_comp_jbd2_journal_set_triggers);
 EXPORT_SYMBOL(jrnl_comp_jbd2_journal_dirty_metadata);
 EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_journal_dirty_metadata_range);
+EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_journal_dirty_bits);
+EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_journal_dirty_derived);
 EXPORT_SYMBOL(jrnl_comp_jbd2_journal_forget);
 EXPORT_SYMBOL(jrnl_comp_jbd2_journal_flush);
 EXPORT_SYMBOL(jrnl_comp_jbd2_journal_revoke);
@@ -2216,6 +2218,7 @@ static int journal_reset(jrnl_comp_journal_t *journal)
 	/* Recovery consumed any compact log; new mounts default to full images. */
 	jrnl_comp_jbd2_clear_feature_subblock(journal);
 	jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
+	jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
 
 	/*
 	 * As a special case, if the on-disk copy is already marked as needing
@@ -2375,6 +2378,7 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 	bool had_fast_commit = false;
 	bool had_subblock = false;
 	bool had_subblock_commit = false;
+	bool had_subblock_derive = false;
 
 	BUG_ON(!mutex_is_locked(&journal->j_checkpoint_mutex));
 	lock_buffer(journal->j_sb_buffer);
@@ -2406,6 +2410,10 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 		jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
 		had_subblock_commit = true;
 	}
+	if (jrnl_comp_jbd2_has_feature_subblock_derive(journal)) {
+		jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
+		had_subblock_derive = true;
+	}
 	jrnl_comp_jbd2_write_superblock(journal, write_flags);
 
 	if (had_fast_commit)
@@ -2414,6 +2422,8 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 		jrnl_comp_jbd2_set_feature_subblock(journal);
 	if (had_subblock_commit)
 		jrnl_comp_jbd2_set_feature_subblock_commit(journal);
+	if (had_subblock_derive)
+		jrnl_comp_jbd2_set_feature_subblock_derive(journal);
 
 	/* Log is empty */
 	write_lock(&journal->j_state_lock);
@@ -3418,6 +3428,7 @@ static struct b_jh_entry *journal_alloc_journal_head_entry(void)
 
 static void journal_free_journal_head_entry(struct b_jh_entry *jh_entry)
 {
+	kfree(jh_entry->b_derive_bits);
 	kmem_cache_free(jrnl_comp_jbd2_journal_head_entry_cache, jh_entry);
 }
 

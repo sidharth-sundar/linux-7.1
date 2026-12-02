@@ -343,15 +343,14 @@ void jrnl_comp_ext4_free_inode(jrnl_comp_handle_t *handle, struct inode *inode)
 			atomic_dec(&fg->used_dirs);
 	}
 	BUFFER_TRACE(bh2, "call jrnl_comp_ext4_handle_dirty_metadata");
-	/* Only this group's descriptor (with its checksums) changed. */
-	fatal = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bh2,
+	/* Only this group's counters and checksums changed. */
+	fatal = jrnl_comp_ext4_handle_dirty_derived(handle, bh2,
 			(char *)gdp - bh2->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
 out:
 	if (cleared) {
 		BUFFER_TRACE(bitmap_bh, "call jrnl_comp_ext4_handle_dirty_metadata");
 		/* Only the cleared bit changed; its checksum lives in the descriptor. */
-		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bitmap_bh,
-				bit / 8, 1);
+		err = jrnl_comp_ext4_handle_dirty_bits(handle, bitmap_bh, bit, 1);
 		if (!fatal)
 			fatal = err;
 	} else {
@@ -954,6 +953,7 @@ struct inode *__jrnl_comp_ext4_new_inode(struct mnt_idmap *idmap,
 	jrnl_comp_ext4_group_t flex_group;
 	struct jrnl_comp_ext4_group_info *grp = NULL;
 	bool encrypt = false;
+	bool gd_flags_changed = false;
 
 	/* Cannot create files in a deleted directory */
 	if (!dir || !dir->i_nlink)
@@ -1145,8 +1145,7 @@ got:
 	    (gdp->bg_flags & cpu_to_le16(JRNL_COMP_EXT4_BG_INODE_UNINIT)))
 		err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, inode_bitmap_bh);
 	else
-		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL,
-				inode_bitmap_bh, (ino - 1) / 8, 1);
+		err = jrnl_comp_ext4_handle_dirty_bits(handle, inode_bitmap_bh, ino - 1, 1);
 	if (err) {
 		jrnl_comp_ext4_std_error(sb, err);
 		goto out;
@@ -1187,6 +1186,7 @@ got:
 		if (jrnl_comp_ext4_has_group_desc_csum(sb) &&
 		    (gdp->bg_flags & cpu_to_le16(JRNL_COMP_EXT4_BG_BLOCK_UNINIT))) {
 			gdp->bg_flags &= cpu_to_le16(~JRNL_COMP_EXT4_BG_BLOCK_UNINIT);
+			gd_flags_changed = true;
 			jrnl_comp_ext4_free_group_clusters_set(sb, gdp,
 				jrnl_comp_ext4_free_clusters_after_init(sb, group, gdp));
 			jrnl_comp_ext4_block_bitmap_csum_set(sb, gdp, block_bitmap_bh);
@@ -1222,6 +1222,7 @@ got:
 			jrnl_comp_ext4_itable_unused_count(sb, gdp);
 		if (gdp->bg_flags & cpu_to_le16(JRNL_COMP_EXT4_BG_INODE_UNINIT)) {
 			gdp->bg_flags &= cpu_to_le16(~JRNL_COMP_EXT4_BG_INODE_UNINIT);
+			gd_flags_changed = true;
 			free = 0;
 		}
 		/*
@@ -1255,8 +1256,15 @@ got:
 	jrnl_comp_ext4_unlock_group(sb, group);
 
 	BUFFER_TRACE(group_desc_bh, "call jrnl_comp_ext4_handle_dirty_metadata");
-	err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, group_desc_bh,
-			(char *)gdp - group_desc_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
+	/* Counters, unused inodes and checksums are derivable; flags are not. */
+	if (gd_flags_changed)
+		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, group_desc_bh,
+				(char *)gdp - group_desc_bh->b_data,
+				JRNL_COMP_EXT4_DESC_SIZE(sb));
+	else
+		err = jrnl_comp_ext4_handle_dirty_derived(handle, group_desc_bh,
+				(char *)gdp - group_desc_bh->b_data,
+				JRNL_COMP_EXT4_DESC_SIZE(sb));
 	if (err) {
 		jrnl_comp_ext4_std_error(sb, err);
 		goto out;

@@ -95,6 +95,8 @@ static void jrnl_comp_jbd2_get_transaction(jrnl_comp_journal_t *journal,
 	transaction->t_jrnl_comp_cjfs_depth = journal->j_jrnl_comp_cjfs_depth;
 	transaction->t_jrnl_comp_cjfs_eager = journal->j_jrnl_comp_cjfs_eager;
 	transaction->t_subblock_granularity = journal->j_subblock_granularity;
+	transaction->t_subblock_derive = journal->j_subblock_granularity &&
+		journal->j_subblock_derive;
 	transaction->t_jrnl_comp_cjfs_window_us = journal->j_jrnl_comp_cjfs_window_us;
 	transaction->t_jrnl_comp_cjfs_generation = journal->j_jrnl_comp_cjfs_generation;
 	transaction->t_expires = jiffies + journal->j_commit_interval;
@@ -1767,8 +1769,54 @@ static void shard_shadow_account(jrnl_comp_handle_t *handle, struct jrnl_comp_jo
 	spin_unlock(&jh->b_state_lock);
 }
 
+enum dirty_kind { DIRTY_BYTES, DIRTY_BITS, DIRTY_DERIVED };
+
+/*
+ * Derive mode: record bits first..first+count-1 (DIRTY_BITS) or the derivable
+ * state (DIRTY_DERIVED) in this version, leaving the byte mask alone. Returns
+ * false if the transaction does not derive; the caller then marks bytes.
+ */
+static bool dirty_derive(jrnl_comp_transaction_t *transaction, struct jrnl_comp_journal_head *jh,
+			 struct b_jh_entry *entry, struct buffer_head *bh, enum dirty_kind kind,
+			 unsigned int first, unsigned int count)
+{
+	unsigned char *bits = NULL;
+
+	if (kind == DIRTY_BYTES || !transaction->t_subblock_derive)
+		return false;
+	if (kind == DIRTY_BITS && !READ_ONCE(entry->b_derive_bits))
+		bits = kzalloc(bh->b_size, GFP_NOFS | __GFP_NOFAIL);
+	spin_lock(&jh->b_state_lock);
+	if (bits && !entry->b_derive_bits) {
+		entry->b_derive_bits = bits;
+		bits = NULL;
+	}
+	if (entry->b_subblock_tid != transaction->t_tid) {
+		entry->b_subblock_tid = transaction->t_tid;
+		entry->b_subblock_dirty = 0;
+	}
+	if (entry->b_derive_tid != transaction->t_tid) {
+		if (entry->b_derive_bits && (entry->b_derive_state & JRNL_COMP_JBD2_DERIVE_BITS))
+			memset(entry->b_derive_bits, 0, bh->b_size);
+		entry->b_derive_tid = transaction->t_tid;
+		entry->b_derive_state = 0;
+	}
+	if (kind == DIRTY_BITS) {
+		jrnl_comp_jbd2_sb_touch_bits(entry->b_derive_bits, first, count);
+		entry->b_derive_state |= JRNL_COMP_JBD2_DERIVE_BITS;
+	} else {
+		entry->b_derive_state |= JRNL_COMP_JBD2_DERIVE_UNLOGGED;
+	}
+	/* A trigger rewrites bytes at commit: those must still be logged. */
+	jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, entry->b_triggers);
+	spin_unlock(&jh->b_state_lock);
+	kfree(bits);
+	return true;
+}
+
 static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, struct buffer_head *bh,
-				       unsigned int offset, unsigned int length)
+				       unsigned int offset, unsigned int length,
+				       enum dirty_kind kind, unsigned int first, unsigned int count)
 {
 	jrnl_comp_transaction_t *transaction = handle->h_transaction;
 	jrnl_comp_journal_t *journal = transaction->t_journal;
@@ -1778,6 +1826,9 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 	int ver_tid = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(transaction);
 
 	if (offset >= bh->b_size || !length || length > bh->b_size - offset)
+		return -EINVAL;
+	if (kind == DIRTY_BITS && (!count || first >= bh->b_size * 8 ||
+				   count > bh->b_size * 8 - first))
 		return -EINVAL;
 	if (!buffer_jbd(bh))
 		return -EUCLEAN;
@@ -1825,6 +1876,8 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 		if (!jrnl_comp_jbd2_sb_size_valid(bh->b_size) ||
 		    bh->b_size != journal->j_blocksize)
 			return -EINVAL;
+		if (dirty_derive(transaction, jh, entry, bh, kind, first, count))
+			goto marked;
 		spin_lock(&jh->b_state_lock);
 		if (entry->b_subblock_tid != transaction->t_tid) {
 			entry->b_subblock_tid = transaction->t_tid;
@@ -1839,6 +1892,7 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 		jrnl_comp_jbd2_sb_mark_trigger(&entry->b_subblock_dirty, entry->b_triggers);
 		spin_unlock(&jh->b_state_lock);
 	}
+marked:
 	if (READ_ONCE(shard_shadow))
 		shard_shadow_account(handle, jh, transaction, offset, length);
 	if (jh->b_jh_entry[ver_tid]->b_modified == 1) {
@@ -1989,15 +2043,56 @@ int jrnl_comp_jbd2_journal_dirty_metadata_range(jrnl_comp_handle_t *handle, stru
 	int ret;
 
 	if (!trace_jrnl_comp_jbd2_interval_enabled())
-		return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length);
+		return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length,
+							       DIRTY_BYTES, 0, 0);
 	ctx = ji_handle(handle);
 	ji_emit(ctx, JI_DIRTY, true, 0);
-	ret = __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length);
+	ret = __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length,
+						      DIRTY_BYTES, 0, 0);
 	ji_emit(ctx, JI_DIRTY, false, ret);
 	return ret;
 #else
-	return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length);
+	return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length,
+						       DIRTY_BYTES, 0, 0);
 #endif
+}
+
+/**
+ * jrnl_comp_jbd2_journal_dirty_bits - mark changed bits of a bitmap block
+ * @handle: active handle
+ * @bh: buffer acquired with journal write access
+ * @first: first changed bit (ext4 little-endian bit order)
+ * @count: number of changed bits
+ *
+ * With SUBBLOCK_DERIVE the commit logs the committed value of exactly these
+ * bits (a bit record); otherwise the bytes holding them. Any checksum of the
+ * block kept elsewhere must be recomputed by the filesystem's j_derive_replay.
+ */
+int jrnl_comp_jbd2_journal_dirty_bits(jrnl_comp_handle_t *handle, struct buffer_head *bh,
+				      unsigned int first, unsigned int count)
+{
+	if (!count || first >= bh->b_size * 8 || count > bh->b_size * 8 - first)
+		return -EINVAL;
+	return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, first / 8,
+			(first + count - 1) / 8 - first / 8 + 1, DIRTY_BITS, first, count);
+}
+
+/**
+ * jrnl_comp_jbd2_journal_dirty_derived - mark bytes recomputed after replay
+ * @handle: active handle
+ * @bh: buffer acquired with journal write access
+ * @offset: first modified byte
+ * @length: modified bytes
+ *
+ * With SUBBLOCK_DERIVE these bytes are not logged: the filesystem's
+ * j_derive_replay recomputes them from replayed blocks. The buffer still
+ * belongs to the transaction for checkpointing. Otherwise the bytes are logged.
+ */
+int jrnl_comp_jbd2_journal_dirty_derived(jrnl_comp_handle_t *handle, struct buffer_head *bh,
+					 unsigned int offset, unsigned int length)
+{
+	return __jrnl_comp_jbd2_journal_dirty_metadata(handle, bh, offset, length,
+						       DIRTY_DERIVED, 0, 0);
 }
 
 int jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, struct buffer_head *bh)

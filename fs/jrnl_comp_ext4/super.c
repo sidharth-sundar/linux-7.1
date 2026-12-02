@@ -5925,6 +5925,124 @@ static int jrnl_comp_ext4_get_tree(struct fs_context *fc)
  * initial mount, once the journal has been initialised but before we've
  * done any recovery; and again on any subsequent remount.
  */
+/* Directories among the allocated inodes of group: recount from the inode table. */
+static int jrnl_comp_ext4_derive_dirs(struct super_block *sb, struct jrnl_comp_ext4_group_desc *gdp,
+				      const char *ibitmap, unsigned int *dirs)
+{
+	unsigned int ipg = JRNL_COMP_EXT4_INODES_PER_GROUP(sb), isz = JRNL_COMP_EXT4_INODE_SIZE(sb);
+	jrnl_comp_ext4_fsblk_t table = jrnl_comp_ext4_inode_table(sb, gdp), cur = 0;
+	struct buffer_head *bh = NULL;
+	unsigned int i;
+
+	*dirs = 0;
+	for (i = 0; i < ipg; i++) {
+		jrnl_comp_ext4_fsblk_t blk;
+		struct jrnl_comp_ext4_inode *raw;
+
+		if (!jrnl_comp_ext4_test_bit(i, ibitmap))
+			continue;
+		blk = table + ((u64)i * isz) / sb->s_blocksize;
+		if (!bh || cur != blk) {
+			brelse(bh);
+			bh = sb_bread(sb, blk);
+			if (!bh)
+				return -EIO;
+			cur = blk;
+		}
+		raw = (void *)(bh->b_data + ((u64)i * isz) % sb->s_blocksize);
+		if (S_ISDIR(le16_to_cpu(raw->i_mode)))
+			(*dirs)++;
+	}
+	brelse(bh);
+	return 0;
+}
+
+/*
+ * Journal derive mode (j_derive_replay): bitmaps received bit records and
+ * their group descriptors were not logged, so recompute each affected group's
+ * free counts, unused inodes, directory count and checksums from its replayed
+ * bitmaps and inode table. Groups whose bitmaps are uninitialized keep their
+ * descriptor values. Runs during recovery, before the device sync that makes
+ * the replayed blocks durable; writes go through the same buffer cache.
+ */
+static int jrnl_comp_ext4_derive_replay(jrnl_comp_journal_t *journal, const u64 *blocks,
+					unsigned int nr, bool all)
+{
+	struct super_block *sb = journal->j_private;
+	struct jrnl_comp_ext4_sb_info *sbi = JRNL_COMP_EXT4_SB(sb);
+	unsigned int ipg = JRNL_COMP_EXT4_INODES_PER_GROUP(sb), k;
+	jrnl_comp_ext4_group_t g;
+	int err = 0;
+
+	for (g = 0; g < sbi->s_groups_count && !err; g++) {
+		struct jrnl_comp_ext4_group_desc *gdp;
+		struct buffer_head *gd_bh, *bh;
+		jrnl_comp_ext4_fsblk_t bb, ib;
+		bool hit = all;
+		u16 flags;
+
+		gdp = jrnl_comp_ext4_get_group_desc(sb, g, &gd_bh);
+		if (!gdp)
+			return -EFSCORRUPTED;
+		bb = jrnl_comp_ext4_block_bitmap(sb, gdp);
+		ib = jrnl_comp_ext4_inode_bitmap(sb, gdp);
+		for (k = 0; k < nr && !hit; k++)
+			hit = blocks[k] == bb || blocks[k] == ib;
+		if (!hit)
+			continue;
+		flags = jrnl_comp_ext4_has_group_desc_csum(sb) ? le16_to_cpu(gdp->bg_flags) : 0;
+		lock_buffer(gd_bh);
+		if (!(flags & JRNL_COMP_EXT4_BG_BLOCK_UNINIT)) {
+			bh = sb_bread(sb, bb);
+			if (!bh) {
+				err = -EIO;
+				goto unlock;
+			}
+			jrnl_comp_ext4_free_group_clusters_set(sb, gdp,
+				jrnl_comp_ext4_count_free(bh->b_data,
+						JRNL_COMP_EXT4_CLUSTERS_PER_GROUP(sb) / 8));
+			jrnl_comp_ext4_block_bitmap_csum_set(sb, gdp, bh);
+			brelse(bh);
+		}
+		if (!(flags & JRNL_COMP_EXT4_BG_INODE_UNINIT)) {
+			unsigned int dirs, last, unused;
+
+			bh = sb_bread(sb, ib);
+			if (!bh) {
+				err = -EIO;
+				goto unlock;
+			}
+			jrnl_comp_ext4_free_inodes_set(sb, gdp,
+				jrnl_comp_ext4_count_free(bh->b_data, ipg / 8));
+			/* Unused inodes are a high-water mark: only allocations lower it. */
+			last = ipg;
+			for (k = ipg; k > 0; k--)
+				if (jrnl_comp_ext4_test_bit(k - 1, bh->b_data)) {
+					last = k;
+					break;
+				}
+			unused = k ? ipg - last : ipg;
+			if (jrnl_comp_ext4_has_group_desc_csum(sb))
+				jrnl_comp_ext4_itable_unused_set(sb, gdp,
+					min(unused, jrnl_comp_ext4_itable_unused_count(sb, gdp)));
+			err = jrnl_comp_ext4_derive_dirs(sb, gdp, bh->b_data, &dirs);
+			if (!err) {
+				jrnl_comp_ext4_used_dirs_set(sb, gdp, dirs);
+				jrnl_comp_ext4_inode_bitmap_csum_set(sb, gdp, bh);
+			}
+			brelse(bh);
+		}
+		jrnl_comp_ext4_group_desc_csum_set(sb, g, gdp);
+unlock:
+		unlock_buffer(gd_bh);
+		mark_buffer_dirty(gd_bh);
+	}
+	if (!err)
+		jrnl_comp_ext4_msg(sb, KERN_INFO, "recomputed group descriptors from %s%u replayed bitmaps",
+				   all ? "more than " : "", nr);
+	return err;
+}
+
 static void jrnl_comp_ext4_init_journal_params(struct super_block *sb, jrnl_comp_journal_t *journal)
 {
 	struct jrnl_comp_ext4_sb_info *sbi = JRNL_COMP_EXT4_SB(sb);
@@ -5933,6 +6051,7 @@ static void jrnl_comp_ext4_init_journal_params(struct super_block *sb, jrnl_comp
 	journal->j_min_batch_time = sbi->s_min_batch_time;
 	journal->j_max_batch_time = sbi->s_max_batch_time;
 	jrnl_comp_ext4_fc_init(sb, journal);
+	journal->j_derive_replay = jrnl_comp_ext4_derive_replay;
 
 	write_lock(&journal->j_state_lock);
 	if (test_opt(sb, BARRIER))

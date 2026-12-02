@@ -4191,12 +4191,16 @@ jrnl_comp_ext4_mb_mark_context(jrnl_comp_handle_t *handle, struct super_block *s
 	if (synthesized || !len)
 		err = jrnl_comp_ext4_handle_dirty_metadata(handle, NULL, bitmap_bh);
 	else
-		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, bitmap_bh,
-				blkoff / 8, (blkoff + len - 1) / 8 - blkoff / 8 + 1);
+		err = jrnl_comp_ext4_handle_dirty_bits(handle, bitmap_bh, blkoff, len);
 	if (err)
 		goto out_err;
-	err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, gdp_bh,
-			(char *)gdp - gdp_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
+	/* Only counters and checksums changed, unless the flags did. */
+	if (synthesized)
+		err = jrnl_comp_ext4_handle_dirty_metadata_range(handle, NULL, gdp_bh,
+				(char *)gdp - gdp_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
+	else
+		err = jrnl_comp_ext4_handle_dirty_derived(handle, gdp_bh,
+				(char *)gdp - gdp_bh->b_data, JRNL_COMP_EXT4_DESC_SIZE(sb));
 	if (err)
 		goto out_err;
 

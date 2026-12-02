@@ -102,10 +102,13 @@ static ssize_t jrnl_comp_cjfs_attr_access(struct jrnl_comp_ext4_sb_info *sbi, co
   else if (!strcmp(name, "pending_subblock_granularity"))
    ret = sysfs_emit(out, "%u\n", j->j_subblock_pending_granularity);
   else if (!strcmp(name, "subblock_status"))
-   ret = sysfs_emit(out, "%u %llu %llu %llu %llu\n",
+   /* Fields 6-8 (derive mode, bit records, unlogged derivable blocks) appended. */
+   ret = sysfs_emit(out, "%u %llu %llu %llu %llu %u %llu %llu\n",
       j->j_subblock_granularity,
       READ_ONCE(j->j_subblock_containers), READ_ONCE(j->j_subblock_images),
-      READ_ONCE(j->j_subblock_payload_bytes), READ_ONCE(j->j_subblock_replayed));
+      READ_ONCE(j->j_subblock_payload_bytes), READ_ONCE(j->j_subblock_replayed),
+      j->j_subblock_derive, READ_ONCE(j->j_subblock_bit_records),
+      READ_ONCE(j->j_subblock_derived_unlogged));
   goto unlock_config;
  }
  if (in && is_journal_aborted(j) &&

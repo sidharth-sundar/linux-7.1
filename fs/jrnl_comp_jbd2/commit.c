@@ -178,16 +178,33 @@ static void journal_submit_subblock(jrnl_comp_transaction_t *t, struct buffer_he
 }
 
 /*
- * The expanded dirty mask of jh's entry in t, or 0 if the buffer must be
- * logged as a full image. Also returns the next buffer on t's list.
+ * How one buffer of a sub-block transaction is logged. mask: expanded byte
+ * ranges; bit_bytes: size of its bit record (derive mode), 0 if none. Both
+ * zero: the buffer is derivable and logs nothing, but still travels with a
+ * container so that its commit and checkpoint lifecycle are unchanged.
  */
-static unsigned long long journal_subblock_mask(jrnl_comp_transaction_t *t,
+struct subblock_plan {
+	unsigned long long mask;
+	unsigned int bit_bytes;
+};
+
+/*
+ * Plan jh's entry in t; false if the buffer must be logged as a full image.
+ * Also returns the next buffer on t's list. A committing version's masks no
+ * longer change, and its bytes are those of b_frozen_data if a later handle
+ * has copied it, else of the buffer (which a later handle copies under
+ * b_state_lock before changing it): both are stable here.
+ */
+static bool journal_subblock_plan(jrnl_comp_transaction_t *t,
 		struct jrnl_comp_journal_head *jh, struct b_jh_entry *entry,
-		struct jrnl_comp_journal_head **next)
+		struct jrnl_comp_journal_head **next, struct subblock_plan *plan)
 {
-	unsigned int size = t->t_journal->j_blocksize, units = size / 64;
+	unsigned int size = t->t_journal->j_blocksize, units = size / 64, derive = 0;
+	struct buffer_head *bh = jrnl_comp_jh2bh(jh);
 	unsigned long long mask;
 
+	plan->mask = 0;
+	plan->bit_bytes = 0;
 	spin_lock(&jh->b_state_lock);
 	*next = entry->b_tnext;
 	mask = entry->b_subblock_tid == t->t_tid ?
@@ -195,14 +212,26 @@ static unsigned long long journal_subblock_mask(jrnl_comp_transaction_t *t,
 	/* The packed image is taken after the trigger: add the bytes it writes. */
 	jrnl_comp_jbd2_sb_mark_trigger(&mask, entry->b_triggers);
 	jrnl_comp_jbd2_sb_mark_trigger(&mask, entry->b_frozen_triggers);
-	spin_unlock(&jh->b_state_lock);
 	mask = jrnl_comp_jbd2_sb_expand(mask, t->t_subblock_granularity);
-	if (!mask || mask == ~0ULL || jrnl_comp_jh2bh(jh)->b_size != size)
-		return 0;
+	if (t->t_subblock_derive && entry->b_derive_tid == t->t_tid)
+		derive = entry->b_derive_state;
+	if (mask != ~0ULL && bh->b_size == size && (derive & JRNL_COMP_JBD2_DERIVE_BITS)) {
+		const unsigned char *image = entry->b_frozen_data ?
+			(unsigned char *)entry->b_frozen_data : (unsigned char *)bh->b_data;
+
+		plan->bit_bytes = jrnl_comp_jbd2_sb_bits_required(entry->b_derive_bits,
+								  image, size);
+	}
+	spin_unlock(&jh->b_state_lock);
+	if (mask == ~0ULL || bh->b_size != size)
+		return false;
+	if (!mask && !derive)
+		return false;
 	/* Never turn an invalid out-of-block mark into a partial image. */
 	if (units < 64 && (mask >> units))
-		return 0;
-	return mask;
+		return false;
+	plan->mask = mask;
+	return true;
 }
 
 /* Container bytes (records and payload) needed for one source's mask. */
@@ -224,8 +253,9 @@ static unsigned int journal_subblock_required(unsigned long long mask, unsigned 
 
 /*
  * Can t be written as one self-committing container? Every buffer must take a
- * sub-block image and all of them must fit in one block. A committing
- * transaction's masks no longer change, so the packer sees the same answer.
+ * sub-block image and all of them must fit in one block, which must hold at
+ * least one record. A committing transaction's masks no longer change, so the
+ * packer sees the same answer.
  */
 static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
 {
@@ -238,15 +268,18 @@ static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
 	if (!t->t_subblock_granularity || !jh || !t->t_jrnl_comp_cjfs_eager ||
 	    !jrnl_comp_jbd2_has_feature_subblock(j) || !jrnl_comp_jbd2_has_feature_csum3(j) ||
 	    !jrnl_comp_jbd2_has_feature_subblock_commit(j) ||
+	    (t->t_subblock_derive && !jrnl_comp_jbd2_has_feature_subblock_derive(j)) ||
 	    jrnl_comp_jbd2_has_feature_async_commit(j) || !jrnl_comp_jbd2_sb_size_valid(size))
 		return false;
 	/* Walk the whole circular list: every buffer must go into the container. */
 	do {
-		unsigned long long mask = journal_subblock_mask(t, jh, jh->b_jh_entry[slot], &next);
+		struct subblock_plan plan;
 
-		if (!mask)
+		if (!journal_subblock_plan(t, jh, jh->b_jh_entry[slot], &next, &plan))
 			return false;
-		used += journal_subblock_required(mask, units, &bytes);
+		if (plan.mask)
+			used += journal_subblock_required(plan.mask, units, &bytes);
+		used += plan.bit_bytes;
 		if (used > size || ++sources > 64)
 			return false;
 		jh = next;
@@ -256,7 +289,77 @@ static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
 		WRITE_ONCE(subblock_onecommit_miscount, READ_ONCE(subblock_onecommit_miscount) + 1);
 		return false;
 	}
-	return true;
+	return used > JRNL_COMP_JBD2_SB_HEADER_SIZE;
+}
+
+/*
+ * Move one planned source into the open container: take its shadow (the
+ * container's I/O completes it) and append its ranges and bit record.
+ */
+static int journal_pack_one(jrnl_comp_transaction_t *t, struct jrnl_comp_journal_head *jh,
+			    struct b_jh_entry *entry, const struct subblock_plan *plan,
+			    struct buffer_head *packed, struct subblock_io *io,
+			    struct list_head *io_bufs)
+{
+	jrnl_comp_journal_t *j = t->t_journal;
+	struct buffer_head *source = jrnl_comp_jh2bh(jh), *shadow;
+	unsigned int size = j->j_blocksize, units = size / 64, i, bytes = 0;
+	unsigned long long mask = plan->mask;
+	const unsigned char *image;
+	int escaped, err = 0;
+
+	atomic_inc(&source->b_count);
+	set_buffer_jwrite(source);
+	/* This temporary bh is never submitted: the packed I/O completes it. */
+	escaped = jrnl_comp_jbd2_journal_write_metadata_buffer(t, jh, &shadow, 0);
+	J_ASSERT(escaped >= 0);
+	spin_lock(&jh->b_state_lock);
+	entry->b_subblock_packed = true;
+	entry->b_subblock_packed_tid = t->t_tid;
+	spin_unlock(&jh->b_state_lock);
+	lock_buffer(shadow);
+	clear_buffer_dirty(shadow);
+	jrnl_comp_jbd2_file_log_bh(io_bufs, shadow);
+	J_ASSERT(io->count < ARRAY_SIZE(io->sources));
+	io->sources[io->count++] = shadow;
+	t->t_subblock_packed++;
+	image = kmap_local_folio(shadow->b_folio,
+				offset_in_folio(shadow->b_folio, shadow->b_data));
+	for (i = 0; i < units;) {
+		unsigned int first, length, pos;
+
+		if (!(mask & (1ULL << i))) {
+			i++;
+			continue;
+		}
+		first = i++;
+		while (i < units && (mask & (1ULL << i)))
+			i++;
+		length = (i - first) * 64;
+		bytes += length;
+		pos = jrnl_comp_jbd2_sb_get16((unsigned char *)packed->b_data + 16);
+		J_ASSERT(!jrnl_comp_jbd2_sb_append((unsigned char *)packed->b_data,
+			packed->b_size, source->b_blocknr, first * 64, length, image));
+		/* Inline payload is unescaped; its magic cannot be a log header. */
+		if (escaped && !first)
+			jrnl_comp_jbd2_sb_put32((unsigned char *)packed->b_data + pos +
+				      JRNL_COMP_JBD2_SB_RECORD_SIZE, JRNL_COMP_JBD2_MAGIC_NUMBER);
+	}
+	if (plan->bit_bytes) {
+		/* The shadow holds the bytes the plan was computed from. */
+		if (WARN_ON_ONCE(jrnl_comp_jbd2_sb_append_bits((unsigned char *)packed->b_data,
+				packed->b_size, source->b_blocknr, entry->b_derive_bits, image)))
+			err = -EFSCORRUPTED;
+		j->j_subblock_bit_records++;
+	}
+	kunmap_local(image);
+	if (mask) {
+		j->j_subblock_images++;
+		j->j_subblock_payload_bytes += bytes;
+	} else if (!plan->bit_bytes) {
+		j->j_subblock_derived_unlogged++;
+	}
+	return err;
 }
 
 /*
@@ -265,6 +368,8 @@ static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
  * Thus packed allocation uses at most one log block per removed source, within
  * the original full-image credit reservation. get_descriptor_buffer consumes
  * one credit per actual packed block; do not charge each packed source again.
+ * A derivable source that logs nothing joins an open container, possibly in a
+ * second pass; with none open it stays on the full-image path.
  */
 /*
  * With commit != NULL the caller has checked journal_subblock_onecommit_fits():
@@ -281,30 +386,37 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 	unsigned int gran = t->t_subblock_granularity;
 	unsigned int size = j->j_blocksize, units = size / 64;
 	int remaining = t->t_nr_buffers, slot = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(t), err = 0;
+	bool deferred = false;
 	unsigned int type;
 
 	if (!gran)
 		return 0;
 	if (!t->t_jrnl_comp_cjfs_eager || !jrnl_comp_jbd2_has_feature_subblock(j) ||
-	    !jrnl_comp_jbd2_has_feature_csum3(j) || !jrnl_comp_jbd2_sb_size_valid(size))
+	    !jrnl_comp_jbd2_has_feature_csum3(j) || !jrnl_comp_jbd2_sb_size_valid(size) ||
+	    (t->t_subblock_derive && !jrnl_comp_jbd2_has_feature_subblock_derive(j)))
 		return -EFSCORRUPTED;
 	while (remaining-- && jh && !is_journal_aborted(j)) {
 		struct jrnl_comp_journal_head *next;
 		struct b_jh_entry *entry = jh->b_jh_entry[slot];
-		struct buffer_head *source = jrnl_comp_jh2bh(jh), *shadow;
-		unsigned long long mask;
-		unsigned int i, bytes, required, used;
-		const unsigned char *image;
-		int escaped;
+		struct subblock_plan plan;
+		unsigned int bytes, required = 0, used;
 
-		mask = journal_subblock_mask(t, jh, entry, &next);
-		if (!mask)
+		if (!journal_subblock_plan(t, jh, entry, &next, &plan))
 			goto next;
-		required = journal_subblock_required(mask, units, &bytes);
+		if (plan.mask)
+			required = journal_subblock_required(plan.mask, units, &bytes);
+		required += plan.bit_bytes;
+		if (!required) {
+			if (!packed || io->count == ARRAY_SIZE(io->sources)) {
+				deferred = true;
+				goto next;
+			}
+			goto pack;
+		}
 		if (required > size - JRNL_COMP_JBD2_SB_HEADER_SIZE)
 			goto next;
 		used = packed ? jrnl_comp_jbd2_sb_get16((unsigned char *)packed->b_data + 16) : 0;
-		if (packed && required > size - used) {
+		if (packed && (required > size - used || io->count == ARRAY_SIZE(io->sources))) {
 			if (WARN_ON_ONCE(commit)) {
 				err = -EFSCORRUPTED;
 				break;
@@ -333,47 +445,31 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 			if (!commit)
 				jrnl_comp_jbd2_file_log_bh(log_bufs, packed);
 		}
-		atomic_inc(&source->b_count);
-		set_buffer_jwrite(source);
-		/* This temporary bh is never submitted: the packed I/O completes it. */
-		escaped = jrnl_comp_jbd2_journal_write_metadata_buffer(t, jh, &shadow, 0);
-		J_ASSERT(escaped >= 0);
-		spin_lock(&jh->b_state_lock);
-		entry->b_subblock_packed = true;
-		entry->b_subblock_packed_tid = t->t_tid;
-		spin_unlock(&jh->b_state_lock);
-		lock_buffer(shadow);
-		clear_buffer_dirty(shadow);
-		jrnl_comp_jbd2_file_log_bh(io_bufs, shadow);
-		J_ASSERT(io->count < ARRAY_SIZE(io->sources));
-		io->sources[io->count++] = shadow;
-		t->t_subblock_packed++;
-		image = kmap_local_folio(shadow->b_folio,
-					offset_in_folio(shadow->b_folio, shadow->b_data));
-		for (i = 0; i < units;) {
-			unsigned int first, length, pos;
-
-			if (!(mask & (1ULL << i))) {
-				i++;
-				continue;
-			}
-			first = i++;
-			while (i < units && (mask & (1ULL << i)))
-				i++;
-			length = (i - first) * 64;
-			pos = jrnl_comp_jbd2_sb_get16((unsigned char *)packed->b_data + 16);
-			J_ASSERT(!jrnl_comp_jbd2_sb_append((unsigned char *)packed->b_data,
-				packed->b_size, source->b_blocknr, first * 64, length, image));
-			/* Inline payload is unescaped; its magic cannot be a log header. */
-			if (escaped && !first)
-				jrnl_comp_jbd2_sb_put32((unsigned char *)packed->b_data + pos +
-					      JRNL_COMP_JBD2_SB_RECORD_SIZE, JRNL_COMP_JBD2_MAGIC_NUMBER);
-		}
-		kunmap_local(image);
-		j->j_subblock_images++;
-		j->j_subblock_payload_bytes += bytes;
+pack:
+		err = journal_pack_one(t, jh, entry, &plan, packed, io, io_bufs);
+		if (err)
+			break;
 next:
 		jh = next;
+	}
+	/* Derivable sources met before any container was open. */
+	if (deferred && packed && !err) {
+		remaining = t->t_nr_buffers;
+		jh = t->t_buffers;
+		while (remaining-- && jh && !is_journal_aborted(j) &&
+		       io->count < ARRAY_SIZE(io->sources)) {
+			struct jrnl_comp_journal_head *next;
+			struct b_jh_entry *entry = jh->b_jh_entry[slot];
+			struct subblock_plan plan;
+
+			if (journal_subblock_plan(t, jh, entry, &next, &plan) &&
+			    !plan.mask && !plan.bit_bytes) {
+				err = journal_pack_one(t, jh, entry, &plan, packed, io, io_bufs);
+				if (err)
+					break;
+			}
+			jh = next;
+		}
 	}
 	if (packed && commit)
 		*commit = packed;

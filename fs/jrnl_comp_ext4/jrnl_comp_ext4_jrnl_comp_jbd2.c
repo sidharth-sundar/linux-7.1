@@ -386,10 +386,13 @@ int __jrnl_comp_ext4_journal_get_create_access(const char *where, unsigned int l
 	return 0;
 }
 
-int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int line,
-				 jrnl_comp_handle_t *handle, struct inode *inode,
-				 struct buffer_head *bh, unsigned int offset,
-				 unsigned int length)
+enum ext4_dirty_kind { EXT4_DIRTY_BYTES, EXT4_DIRTY_BITS, EXT4_DIRTY_DERIVED };
+
+static int ext4_dirty_common(const char *where, unsigned int line,
+			     jrnl_comp_handle_t *handle, struct inode *inode,
+			     struct buffer_head *bh, unsigned int offset,
+			     unsigned int length, enum ext4_dirty_kind kind,
+			     unsigned int first, unsigned int count)
 {
 	int err = 0;
 
@@ -409,7 +412,13 @@ int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int
 				handle->h_shard_cross = 1;
 			handle->h_shard = inode->i_ino;
 		}
-		err = jrnl_comp_jbd2_journal_dirty_metadata_range(handle, bh, offset, length);
+		if (kind == EXT4_DIRTY_BITS)
+			err = jrnl_comp_jbd2_journal_dirty_bits(handle, bh, first, count);
+		else if (kind == EXT4_DIRTY_DERIVED)
+			err = jrnl_comp_jbd2_journal_dirty_derived(handle, bh, offset, length);
+		else
+			err = jrnl_comp_jbd2_journal_dirty_metadata_range(handle, bh, offset,
+									 length);
 		if (dirblock && outer)
 			handle->h_shard = outer;
 		/* Errors can only happen due to aborted journal or a nasty bug */
@@ -454,6 +463,45 @@ int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int
 		}
 	}
 	return err;
+}
+
+int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int line,
+				 jrnl_comp_handle_t *handle, struct inode *inode,
+				 struct buffer_head *bh, unsigned int offset,
+				 unsigned int length)
+{
+	return ext4_dirty_common(where, line, handle, inode, bh, offset, length,
+				 EXT4_DIRTY_BYTES, 0, 0);
+}
+
+/*
+ * A bitmap block in which only bits first..first+count-1 changed; its checksum
+ * must live outside the block (the group descriptor). With the journal's derive
+ * mode only those bits are logged; otherwise the bytes holding them.
+ */
+int __jrnl_comp_ext4_handle_dirty_bits(const char *where, unsigned int line,
+				       jrnl_comp_handle_t *handle, struct buffer_head *bh,
+				       unsigned int first, unsigned int count)
+{
+	unsigned int offset = first / 8, length = (first + count - 1) / 8 - offset + 1;
+
+	if (!count)
+		return -EINVAL;
+	return ext4_dirty_common(where, line, handle, NULL, bh, offset, length,
+				 EXT4_DIRTY_BITS, first, count);
+}
+
+/*
+ * Group descriptor bytes that jrnl_comp_ext4_derive_replay() recomputes from
+ * the bitmaps (free counts, unused inodes, directories, checksums). Callers
+ * that change anything else (flags) use the byte-range variant.
+ */
+int __jrnl_comp_ext4_handle_dirty_derived(const char *where, unsigned int line,
+					  jrnl_comp_handle_t *handle, struct buffer_head *bh,
+					  unsigned int offset, unsigned int length)
+{
+	return ext4_dirty_common(where, line, handle, NULL, bh, offset, length,
+				 EXT4_DIRTY_DERIVED, 0, 0);
 }
 
 int __jrnl_comp_ext4_handle_dirty_metadata(const char *where, unsigned int line,

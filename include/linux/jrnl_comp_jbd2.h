@@ -293,6 +293,14 @@ typedef struct journal_superblock_s
  * than end recovery at the first type-7 block. Set and cleared with SUBBLOCK.
  */
 #define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT	0x40000000U
+/*
+ * Private: containers may hold bit records (SUBBLOCK_DERIVE), and the
+ * filesystem does not log some blocks it can recompute after replay (ext4:
+ * group descriptor counters and checksums). Recovery applies bit records and
+ * then calls the filesystem's j_derive_replay hook before the log is reset.
+ * Set and cleared with SUBBLOCK when derive is configured.
+ */
+#define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_DERIVE	0x20000000U
 
 /* See "journal feature predicate functions" below */
 
@@ -306,7 +314,8 @@ typedef struct journal_superblock_s
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_CSUM_V3 | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_FAST_COMMIT | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK | \
-					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT)
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT | \
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_DERIVE)
 
 #ifdef __KERNEL__
 
@@ -613,6 +622,8 @@ struct jrnl_comp_transaction_s
 {
 	/* Zero keeps the existing full-block format. Frozen at transaction start. */
 	unsigned int t_subblock_granularity;
+	/* Bit records and unlogged derivable blocks (SUBBLOCK_DERIVE). */
+	bool t_subblock_derive;
 	/* Sources packed into containers; their shadows are never submitted. */
 	unsigned int t_subblock_packed;
 	unsigned int t_jrnl_comp_cjfs_depth;
@@ -879,6 +890,23 @@ struct jrnl_comp_journal_s
 	/* Experimental compact journal; no runtime enablement until replay exists. */
 	unsigned int j_subblock_granularity;
 	unsigned int j_subblock_pending_granularity;
+	/* Derive mode, fixed at reconfiguration with the granularity. */
+	bool j_subblock_derive;
+	/* Derived bits and unlogged derivable blocks, as counted at commit. */
+	u64 j_subblock_bit_records, j_subblock_derived_unlogged;
+	/*
+	 * Set by the filesystem before loading the journal. Recovery calls it
+	 * after replaying the last transaction and before syncing the device,
+	 * with the home blocks that received bit records (all == true: more
+	 * than it recorded; recompute everything). Its writes must go through
+	 * the j_fs_dev buffer cache, so the recovery sync makes them durable
+	 * before the log is reset.
+	 */
+	int (*j_derive_replay)(struct jrnl_comp_journal_s *journal, const u64 *blocks,
+			       unsigned int nr, bool all);
+	u64 *j_derive_blocks;
+	unsigned int j_derive_nr;
+	bool j_derive_all;
 	/* Commit-thread counters; snapshot with READ_ONCE, not a durability ledger. */
 	u64 j_subblock_containers, j_subblock_images, j_subblock_payload_bytes;
 	u64 j_subblock_replayed;
@@ -1557,6 +1585,7 @@ JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(csum3,		CSUM_V3)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(fast_commit,	FAST_COMMIT)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock,	SUBBLOCK)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_commit,	SUBBLOCK_COMMIT)
+JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_derive,	SUBBLOCK_DERIVE)
 
 /* Journal high priority write IO operation flags */
 #define JRNL_COMP_JBD2_JOURNAL_REQ_FLAGS		(REQ_META | REQ_SYNC | REQ_IDLE)
@@ -1720,6 +1749,10 @@ extern int	 jrnl_comp_jbd2_journal_get_undo_access(jrnl_comp_handle_t *, struct 
 void		 jrnl_comp_jbd2_journal_set_triggers(struct buffer_head *,
 					   struct jrnl_comp_jbd2_buffer_trigger_type *type);
 extern int	 jrnl_comp_jbd2_journal_dirty_metadata (jrnl_comp_handle_t *, struct buffer_head *);
+extern int jrnl_comp_jbd2_journal_dirty_bits(jrnl_comp_handle_t *, struct buffer_head *,
+					      unsigned int first, unsigned int count);
+extern int jrnl_comp_jbd2_journal_dirty_derived(jrnl_comp_handle_t *, struct buffer_head *,
+						 unsigned int offset, unsigned int length);
 extern int jrnl_comp_jbd2_journal_dirty_metadata_range(jrnl_comp_handle_t *, struct buffer_head *,
 					    unsigned int, unsigned int);
 extern int	 jrnl_comp_jbd2_journal_forget (jrnl_comp_handle_t *, struct buffer_head *);

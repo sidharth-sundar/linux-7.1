@@ -20,6 +20,16 @@ module_param(max_version_depth, uint, 0644);
 MODULE_PARM_DESC(max_version_depth,
 		 "Highest admitted version depth (experimental above 1; eager full-block only)");
 
+/*
+ * Experimental: with sub-block logging, log changed bitmap bits as bit records
+ * and leave derivable bytes (ext4 group descriptor counters and checksums) to
+ * be recomputed after replay. Read when the journal is reconfigured.
+ */
+static bool subblock_derive;
+module_param(subblock_derive, bool, 0644);
+MODULE_PARM_DESC(subblock_derive,
+		 "Log bitmap changes as bit records and derive group descriptors at replay (needs sub-block logging)");
+
 static bool jrnl_comp_cjfs_depth_admitted(jrnl_comp_journal_t *journal)
 {
  unsigned int depth = journal->j_jrnl_comp_cjfs_pending_depth;
@@ -103,6 +113,8 @@ int jrnl_comp_jbd2_jrnl_comp_cjfs_reconfigure(jrnl_comp_journal_t *journal)
    * next commit persists the feature before using the empty journal.
    */
   lock_buffer(journal->j_sb_buffer);
+  journal->j_subblock_derive = journal->j_subblock_pending_granularity &&
+   READ_ONCE(subblock_derive);
   if (journal->j_subblock_pending_granularity) {
    jrnl_comp_jbd2_set_feature_subblock(journal);
    jrnl_comp_jbd2_set_feature_subblock_commit(journal);
@@ -110,6 +122,10 @@ int jrnl_comp_jbd2_jrnl_comp_cjfs_reconfigure(jrnl_comp_journal_t *journal)
    jrnl_comp_jbd2_clear_feature_subblock(journal);
    jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
   }
+  if (journal->j_subblock_derive)
+   jrnl_comp_jbd2_set_feature_subblock_derive(journal);
+  else
+   jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
   journal->j_subblock_granularity = journal->j_subblock_pending_granularity;
   unlock_buffer(journal->j_sb_buffer);
  }

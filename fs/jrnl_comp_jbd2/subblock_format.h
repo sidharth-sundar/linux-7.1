@@ -23,6 +23,17 @@
 #define JRNL_COMP_JBD2_SB_TIME_OFFSET 20U
 #define JRNL_COMP_JBD2_SB_CSUM_OFFSET 24U
 
+/*
+ * Bit record (journal feature SUBBLOCK_DERIVE): the record's offset field holds
+ * this flag instead of a byte offset, and its payload is a list of 4-byte
+ * entries, each a run of bits of the target block set to one value:
+ *   u16 first bit, u16 (value << 15) | (count - 1).
+ * Replay sets or clears each run in the home block, in record order, so the
+ * result does not depend on the home block's earlier value of those bits.
+ */
+#define JRNL_COMP_JBD2_SB_BITS_FLAG 0x8000U
+#define JRNL_COMP_JBD2_SB_BITS_ENTRY 4U
+
 /* Container size is the journal block size, not an on-disk fixed constant.
  * 4096 remains the maximum representable source for the 64-unit bitmap.
  */
@@ -143,6 +154,155 @@ static inline int jrnl_comp_jbd2_sb_append(unsigned char *data, unsigned int siz
 	return 0;
 }
 
+static inline int jrnl_comp_jbd2_sb_test_bit(const unsigned char *image, unsigned int bit)
+{
+	return (image[bit / 8] >> (bit % 8)) & 1;	/* little-endian bit order, as ext4 */
+}
+
+/*
+ * Bytes a bit record for touched (one bit per image bit, same order) needs,
+ * header included, or 0 if no bit is touched. Runs split where the image
+ * value changes.
+ */
+static inline unsigned int jrnl_comp_jbd2_sb_bits_required(const unsigned char *touched,
+		const unsigned char *image, unsigned int size)
+{
+	unsigned int bit, entries = 0, count = 0, value = 0, run = 0;
+
+	for (bit = 0; bit < size * 8; bit++) {
+		if (!(bit % 8) && !touched[bit / 8]) {
+			bit += 7;
+			run = 0;
+			continue;
+		}
+		if (!jrnl_comp_jbd2_sb_test_bit(touched, bit)) {
+			run = 0;
+			continue;
+		}
+		if (run && count < 0x8000 &&
+		    jrnl_comp_jbd2_sb_test_bit(image, bit) == value) {
+			count++;
+		} else {
+			entries++;
+			count = 1;
+			value = jrnl_comp_jbd2_sb_test_bit(image, bit);
+		}
+		run = 1;
+	}
+	return entries ? JRNL_COMP_JBD2_SB_RECORD_SIZE + entries * JRNL_COMP_JBD2_SB_BITS_ENTRY : 0;
+}
+
+/*
+ * Append a bit record giving image's value of every touched bit.
+ * -1: invalid input or nothing touched, -2: no room. No mutation on error.
+ */
+static inline int jrnl_comp_jbd2_sb_append_bits(unsigned char *data, unsigned int size,
+		unsigned long long block, const unsigned char *touched,
+		const unsigned char *image)
+{
+	unsigned int used, records, need, pos, bit, count = 0, value = 0, run = 0;
+
+	if (!jrnl_comp_jbd2_sb_size_valid(size))
+		return -1;
+	used = jrnl_comp_jbd2_sb_get16(data + 16);
+	records = jrnl_comp_jbd2_sb_get16(data + 18);
+	if (used < JRNL_COMP_JBD2_SB_HEADER_SIZE || used > size)
+		return -1;
+	need = jrnl_comp_jbd2_sb_bits_required(touched, image, size);
+	if (!need)
+		return -1;
+	if (need > size - used)
+		return -2;
+	jrnl_comp_jbd2_sb_put64(data + used, block);
+	jrnl_comp_jbd2_sb_put16(data + used + 8, JRNL_COMP_JBD2_SB_BITS_FLAG);
+	jrnl_comp_jbd2_sb_put16(data + used + 10, need - JRNL_COMP_JBD2_SB_RECORD_SIZE);
+	pos = used + JRNL_COMP_JBD2_SB_RECORD_SIZE - JRNL_COMP_JBD2_SB_BITS_ENTRY;
+	for (bit = 0; bit < size * 8; bit++) {
+		if (!(bit % 8) && !touched[bit / 8]) {
+			bit += 7;
+			run = 0;
+			continue;
+		}
+		if (!jrnl_comp_jbd2_sb_test_bit(touched, bit)) {
+			run = 0;
+			continue;
+		}
+		if (run && count < 0x8000 &&
+		    jrnl_comp_jbd2_sb_test_bit(image, bit) == value) {
+			count++;
+		} else {
+			pos += JRNL_COMP_JBD2_SB_BITS_ENTRY;
+			count = 1;
+			value = jrnl_comp_jbd2_sb_test_bit(image, bit);
+			jrnl_comp_jbd2_sb_put16(data + pos, bit);
+		}
+		jrnl_comp_jbd2_sb_put16(data + pos + 2, (value << 15) | (count - 1));
+		run = 1;
+	}
+	jrnl_comp_jbd2_sb_put16(data + 16, used + need);
+	jrnl_comp_jbd2_sb_put16(data + 18, records + 1);
+	jrnl_comp_jbd2_sb_put32(data + JRNL_COMP_JBD2_SB_CSUM_OFFSET, 0);
+	return 0;
+}
+
+/* Mark count bits from first in a byte-order touched mask (ext4 bit order). */
+static inline void jrnl_comp_jbd2_sb_touch_bits(unsigned char *touched, unsigned int first,
+						unsigned int count)
+{
+	while (count && first % 8) {
+		touched[first / 8] |= 1U << (first % 8);
+		first++;
+		count--;
+	}
+	while (count >= 8) {
+		touched[first / 8] = 0xff;
+		first += 8;
+		count -= 8;
+	}
+	while (count--) {
+		touched[first / 8] |= 1U << (first % 8);
+		first++;
+	}
+}
+
+/* Apply a validated bit record's payload to a home block image. */
+static inline void jrnl_comp_jbd2_sb_apply_bits(unsigned char *home, const unsigned char *p,
+						unsigned int length)
+{
+	unsigned int i;
+
+	for (i = 0; i < length; i += JRNL_COMP_JBD2_SB_BITS_ENTRY) {
+		unsigned int bit = jrnl_comp_jbd2_sb_get16(p + i);
+		unsigned int word = jrnl_comp_jbd2_sb_get16(p + i + 2);
+		unsigned int count = (word & 0x7fff) + 1, value = word >> 15;
+
+		for (; count; count--, bit++) {
+			if (value)
+				home[bit / 8] |= 1U << (bit % 8);
+			else
+				home[bit / 8] &= ~(1U << (bit % 8));
+		}
+	}
+}
+
+/* A bit record's payload: whole entries, each run inside a block of size bytes. */
+static inline int jrnl_comp_jbd2_sb_bits_valid(const unsigned char *p, unsigned int length,
+					       unsigned int avail, unsigned int size)
+{
+	unsigned int i;
+
+	if (!length || length % JRNL_COMP_JBD2_SB_BITS_ENTRY || length > avail)
+		return -1;
+	for (i = 0; i < length; i += JRNL_COMP_JBD2_SB_BITS_ENTRY) {
+		unsigned int first = jrnl_comp_jbd2_sb_get16(p + i);
+		unsigned int count = (jrnl_comp_jbd2_sb_get16(p + i + 2) & 0x7fff) + 1;
+
+		if (first >= size * 8 || count > size * 8 - first)
+			return -1;
+	}
+	return 0;
+}
+
 /*
  * Full structural validation before any record is replayed. Checksum validation
  * is deliberately separate and mandatory at the kernel boundary. Target-device
@@ -180,6 +340,13 @@ static inline int jrnl_comp_jbd2_sb_validate_type(const unsigned char *data, uns
 		offset = jrnl_comp_jbd2_sb_get16(data + pos + 8);
 		length = jrnl_comp_jbd2_sb_get16(data + pos + 10);
 		pos += JRNL_COMP_JBD2_SB_RECORD_SIZE;
+		if (offset == JRNL_COMP_JBD2_SB_BITS_FLAG) {
+			if (used - pos < length ||
+			    jrnl_comp_jbd2_sb_bits_valid(data + pos, length, used - pos, size))
+				return -1;
+			pos += length;
+			continue;
+		}
 		if (offset >= size || !length || length > size - offset ||
 		    offset % granularity || length % granularity ||
 		    length > used - pos)

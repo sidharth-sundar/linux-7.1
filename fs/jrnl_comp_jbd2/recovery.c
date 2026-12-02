@@ -309,6 +309,22 @@ int jrnl_comp_jbd2_journal_recover(jrnl_comp_journal_t *journal)
 		err = do_one_pass(journal, &info, PASS_REVOKE);
 	if (!err)
 		err = do_one_pass(journal, &info, PASS_REPLAY);
+	/*
+	 * Recompute what the filesystem derives from replayed bit records
+	 * before the sync below, which must make both durable before the log
+	 * is reset. Without the hook a derive log cannot be recovered.
+	 */
+	if (!err && (journal->j_derive_nr || journal->j_derive_all)) {
+		if (journal->j_derive_replay)
+			err = journal->j_derive_replay(journal, journal->j_derive_blocks,
+						       journal->j_derive_nr, journal->j_derive_all);
+		else
+			err = -EFSCORRUPTED;
+	}
+	kvfree(journal->j_derive_blocks);
+	journal->j_derive_blocks = NULL;
+	journal->j_derive_nr = 0;
+	journal->j_derive_all = false;
 
 	jrnl_comp_jbd2_debug(1, "JRNL_COMP_JBD2: recovery, exit status %d, "
 		  "recovered transactions %u to %u\n",
@@ -586,6 +602,28 @@ skip_write:
 	return ret;
 }
 
+#define JRNL_COMP_JBD2_DERIVE_MAX_BLOCKS 1024
+
+/* Remember a home block that received a bit record, for j_derive_replay. */
+static void jrnl_comp_jbd2_derive_note(jrnl_comp_journal_t *j, u64 block)
+{
+	unsigned int i;
+
+	if (j->j_derive_all)
+		return;
+	for (i = 0; i < j->j_derive_nr; i++)
+		if (j->j_derive_blocks[i] == block)
+			return;
+	if (!j->j_derive_blocks)
+		j->j_derive_blocks = kvmalloc_array(JRNL_COMP_JBD2_DERIVE_MAX_BLOCKS,
+						    sizeof(u64), GFP_KERNEL);
+	if (!j->j_derive_blocks || j->j_derive_nr == JRNL_COMP_JBD2_DERIVE_MAX_BLOCKS) {
+		j->j_derive_all = true;
+		return;
+	}
+	j->j_derive_blocks[j->j_derive_nr++] = block;
+}
+
 static int jrnl_comp_jbd2_replay_subblocks(jrnl_comp_journal_t *j, struct recovery_info *info,
 				struct buffer_head *bh, jrnl_comp_tid_t tid)
 {
@@ -604,8 +642,11 @@ static int jrnl_comp_jbd2_replay_subblocks(jrnl_comp_journal_t *j, struct recove
 		u64 block = jrnl_comp_jbd2_sb_get64(data + pos);
 		unsigned int offset = jrnl_comp_jbd2_sb_get16(data + pos + 8);
 		unsigned int length = jrnl_comp_jbd2_sb_get16(data + pos + 10);
+		bool bits = offset == JRNL_COMP_JBD2_SB_BITS_FLAG;
 		struct buffer_head *home;
 
+		if (bits && !jrnl_comp_jbd2_has_feature_subblock_derive(j))
+			return -EFSCORRUPTED;
 		if (jrnl_comp_jbd2_journal_test_revoke(j, block, tid)) {
 			info->nr_revoke_hits++;
 			goto next;
@@ -615,7 +656,14 @@ static int jrnl_comp_jbd2_replay_subblocks(jrnl_comp_journal_t *j, struct recove
 		if (!home)
 			return -EIO;
 		lock_buffer(home);
-		memcpy(home->b_data + offset, data + pos + JRNL_COMP_JBD2_SB_RECORD_SIZE, length);
+		if (bits) {
+			jrnl_comp_jbd2_sb_apply_bits((unsigned char *)home->b_data,
+					data + pos + JRNL_COMP_JBD2_SB_RECORD_SIZE, length);
+			jrnl_comp_jbd2_derive_note(j, block);
+		} else {
+			memcpy(home->b_data + offset,
+			       data + pos + JRNL_COMP_JBD2_SB_RECORD_SIZE, length);
+		}
 		set_buffer_uptodate(home);
 		mark_buffer_dirty(home);
 		unlock_buffer(home);

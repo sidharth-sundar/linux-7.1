@@ -183,6 +183,17 @@ int __jrnl_comp_ext4_handle_dirty_metadata_range(const char *where, unsigned int
 #define jrnl_comp_ext4_handle_dirty_metadata_range(handle, inode, bh, offset, length) \
 	__jrnl_comp_ext4_handle_dirty_metadata_range(__func__, __LINE__, (handle), (inode), \
 					   (bh), (offset), (length))
+int __jrnl_comp_ext4_handle_dirty_bits(const char *where, unsigned int line,
+				       jrnl_comp_handle_t *handle, struct buffer_head *bh,
+				       unsigned int first, unsigned int count);
+int __jrnl_comp_ext4_handle_dirty_derived(const char *where, unsigned int line,
+					  jrnl_comp_handle_t *handle, struct buffer_head *bh,
+					  unsigned int offset, unsigned int length);
+#define jrnl_comp_ext4_handle_dirty_bits(handle, bh, first, count) \
+	__jrnl_comp_ext4_handle_dirty_bits(__func__, __LINE__, (handle), (bh), (first), (count))
+#define jrnl_comp_ext4_handle_dirty_derived(handle, bh, offset, length) \
+	__jrnl_comp_ext4_handle_dirty_derived(__func__, __LINE__, (handle), (bh), (offset), \
+					      (length))
 
 jrnl_comp_handle_t *__jrnl_comp_ext4_journal_start_sb(struct inode *inode, struct super_block *sb,
 				  unsigned int line, int type, int blocks,

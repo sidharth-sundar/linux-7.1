@@ -152,6 +152,16 @@ struct b_jh_entry {
 	 */
 	jrnl_comp_tid_t b_subblock_packed_tid;
 	bool b_subblock_packed;
+	/*
+	 * Derive mode, valid while b_derive_tid is this version's tid: bits of
+	 * the block changed by jrnl_comp_jbd2_journal_dirty_bits (one bit per
+	 * block bit, ext4 order; allocated on first use, block-sized), and
+	 * whether the block was dirtied as derivable (not logged unless other
+	 * bytes are). [b_state_lock]
+	 */
+	unsigned char *b_derive_bits;
+	jrnl_comp_tid_t b_derive_tid;
+	unsigned int b_derive_state;
 	/* Set until this version's journal I/O has completed. */
 	unsigned long b_io_state;
 	unsigned 				b_jlist;
