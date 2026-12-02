@@ -32,4 +32,5 @@ void jrnl_comp_closure_own_bits(jrnl_comp_transaction_t *t, struct jrnl_comp_jbd
 /* Commit thread, after the last handle stopped (t_updates == 0). */
 void jrnl_comp_closure_commit_stats(jrnl_comp_transaction_t *t);
 bool jrnl_comp_closure_track_enabled(void);
+bool jrnl_comp_jbd2_pipeline_commit_enabled(void);
 #endif

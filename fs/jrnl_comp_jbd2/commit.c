@@ -69,6 +69,12 @@ int jrnl_comp_jbd2_flush_inline;
 module_param_named(flush_inline, jrnl_comp_jbd2_flush_inline, int, 0644);
 MODULE_PARM_DESC(flush_inline, "Flush stage on the commit thread: 0 off, 1 serial when alone, 2 also pipelined, 3 always (one thread)");
 
+/* Closure fsync records are written only with serial commit (closure.c). */
+bool jrnl_comp_jbd2_pipeline_commit_enabled(void)
+{
+	return READ_ONCE(pipeline_commit);
+}
+
 /* The flush stage is serialized per journal (commit thread inline vs kjournald2flush). */
 static struct mutex *flush_lock_get(jrnl_comp_journal_t *journal)
 {

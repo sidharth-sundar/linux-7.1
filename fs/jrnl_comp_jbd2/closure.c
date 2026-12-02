@@ -380,12 +380,13 @@ enum {
 	CF_RECORDS, CF_RECORD_BYTES, CF_SOURCES, CF_DATA_INODES,
 	CF_SKIP_OFF, CF_SKIP_STATE, CF_SKIP_UNTRACKED, CF_SKIP_FULL, CF_SKIP_FIT,
 	CF_SKIP_EMPTY, CF_SKIP_INODES, CF_SKIP_LATE, CF_SKIP_SPACE, CF_SKIP_DATA, CF_SKIP_INVALIDATE,
-	CF_NR
+	CF_SKIP_PIPELINE, CF_NR
 };
 static const char *const cf_names[CF_NR] = {
 	"records", "record_bytes", "sources", "data_inodes",
 	"skip_off", "skip_state", "skip_untracked", "skip_full", "skip_fit",
 	"skip_empty", "skip_inodes", "skip_late", "skip_space", "skip_data", "skip_invalidate",
+	"skip_pipeline",
 };
 static atomic_long_t cf_stats[CF_NR];
 
@@ -467,12 +468,17 @@ static int cf_add_buffer(struct cf_ctx *c, struct jrnl_comp_journal_head *jh,
 		return 0;
 	if (mask == ~0ULL || bh->b_size != c->size)
 		return CF_SKIP_FULL;
-	/* The live buffer holds T's state: no handle runs and T is not committing. */
+	/*
+	 * The live buffer holds T's state: no handle runs and T is not
+	 * committing. Fire the commit trigger on it before copying, as a
+	 * commit's freeze does: ext4's orphan-file trigger stores its checksum
+	 * in the buffer itself, not in the data it is given.
+	 */
 	src = kmap_local_folio(bh->b_folio, bh_offset(bh));
+	if (e->b_triggers)
+		jrnl_comp_jbd2_buffer_frozen_trigger(jh, src, e->b_triggers);
 	memcpy(c->image, src, c->size);
 	kunmap_local(src);
-	if (e->b_triggers)
-		jrnl_comp_jbd2_buffer_frozen_trigger(jh, c->image, e->b_triggers);
 	for (i = 0; i < 64;) {
 		unsigned int first;
 
@@ -593,6 +599,16 @@ int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
 	    !jrnl_comp_jbd2_has_feature_csum3(journal) ||
 	    !jrnl_comp_jbd2_sb_size_valid(journal->j_blocksize) || current->journal_info) {
 		atomic_long_inc(&cf_stats[CF_SKIP_OFF]);
+		return -EAGAIN;
+	}
+	/*
+	 * Serial commit at version depth 1 only: with pipelined depth-2 commit
+	 * a crash cut showed a transaction with fsync records and no commit
+	 * blocks, followed by an emptied log and a home orphan block whose
+	 * checksum predates its contents (2026-12-02, not yet explained).
+	 */
+	if (jrnl_comp_jbd2_pipeline_commit_enabled() || journal->j_jrnl_comp_cjfs_depth != 1) {
+		atomic_long_inc(&cf_stats[CF_SKIP_PIPELINE]);
 		return -EAGAIN;
 	}
 	c.container = kmalloc(c.size, GFP_NOFS);
