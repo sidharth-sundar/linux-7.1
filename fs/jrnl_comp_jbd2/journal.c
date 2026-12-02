@@ -3429,6 +3429,7 @@ static struct b_jh_entry *journal_alloc_journal_head_entry(void)
 static void journal_free_journal_head_entry(struct b_jh_entry *jh_entry)
 {
 	kfree(jh_entry->b_derive_bits);
+	kfree(jh_entry->b_owner);
 	kmem_cache_free(jrnl_comp_jbd2_journal_head_entry_cache, jh_entry);
 }
 

@@ -114,6 +114,9 @@ static int jrnl_comp_ext4_fsync_journal(struct inode *inode, bool datasync,
 	jrnl_comp_journal_t *journal = JRNL_COMP_EXT4_SB(inode->i_sb)->s_journal;
 	jrnl_comp_tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid;
 
+	/* Closure tracking: name the group the commit must include for this inode. */
+	jrnl_comp_jbd2_closure_seed(journal, READ_ONCE(ei->i_closure_rec));
+
 	/*
 	 * Fastcommit does not really support fsync on directories or other
 	 * special files. Force a full commit.

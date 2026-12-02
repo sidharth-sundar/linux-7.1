@@ -21,6 +21,7 @@
 #include "flush_inline.h"
 #include "interval_diag.h"
 #include "subblock.h"
+#include "closure.h"
 #include <trace/events/jrnl_comp_cjfs.h>
 #include <linux/errno.h>
 #include <linux/slab.h>
@@ -67,6 +68,7 @@ void jrnl_comp_jbd2_journal_free_transaction(jrnl_comp_transaction_t *transactio
 {
 	if (unlikely(ZERO_OR_NULL_PTR(transaction)))
 		return;
+	jrnl_comp_closure_free(transaction);
 	kmem_cache_free(transaction_cache, transaction);
 }
 
@@ -377,6 +379,8 @@ alloc_transaction:
 						    gfp_mask);
 		if (!new_transaction)
 			return -ENOMEM;
+		/* Without its table a transaction is simply not tracked. */
+		jrnl_comp_closure_alloc(new_transaction, gfp_mask & ~__GFP_NOFAIL);
 	}
 
 	jrnl_comp_jbd2_debug(3, "New handle %p going live.\n", handle);
@@ -457,6 +461,7 @@ repeat:
 	 */
 	update_t_max_wait(transaction, ts);
 	handle->h_transaction = transaction;
+	handle->h_group = jrnl_comp_closure_new_group(transaction);
 	handle->h_requested_credits = blocks;
 	handle->h_revoke_credits_requested = handle->h_revoke_credits;
 	handle->h_start_jiffies = jiffies;
@@ -1814,6 +1819,52 @@ static bool dirty_derive(jrnl_comp_transaction_t *transaction, struct jrnl_comp_
 	return true;
 }
 
+/*
+ * Closure tracking: this handle's group takes the units (or, for derive-mode
+ * bits, the bits) the dirty will log, merging with their previous owners.
+ * Derivable bytes are recomputed after replay and join no group. Bytes a
+ * commit trigger writes belong to every group that dirties the buffer.
+ */
+static void closure_own(jrnl_comp_handle_t *handle, struct jrnl_comp_journal_head *jh,
+			struct b_jh_entry *entry, struct buffer_head *bh, unsigned int offset,
+			unsigned int length, enum dirty_kind kind, unsigned int first,
+			unsigned int count)
+{
+	jrnl_comp_transaction_t *t = handle->h_transaction;
+	unsigned int gran = t->t_subblock_granularity;
+	bool derive = kind != DIRTY_BYTES && t->t_subblock_derive;
+	struct jrnl_comp_jbd2_owner *o = NULL;
+	unsigned long long units = 0, trig = 0;
+	u32 g = handle->h_group;
+
+	if (!READ_ONCE(entry->b_owner))
+		o = kzalloc(sizeof(*o), GFP_NOFS | __GFP_NOFAIL);
+	spin_lock(&jh->b_state_lock);
+	if (o && !entry->b_owner) {
+		entry->b_owner = o;
+		o = NULL;
+	}
+	if (entry->b_owner_tid != t->t_tid) {
+		memset(entry->b_owner, 0, sizeof(*entry->b_owner));
+		entry->b_owner_tid = t->t_tid;
+	}
+	if (!derive) {
+		if (!gran || jrnl_comp_jbd2_sb_mark(&units, offset, length))
+			units = ~0ULL;
+		else
+			units = jrnl_comp_jbd2_sb_expand(units, gran);
+	} else if (kind == DIRTY_BITS) {
+		jrnl_comp_closure_own_bits(t, entry->b_owner, first, count, g);
+	}
+	jrnl_comp_jbd2_sb_mark_trigger(&trig, entry->b_triggers);
+	if (trig)
+		units |= gran && trig != ~0ULL ? jrnl_comp_jbd2_sb_expand(trig, gran) : ~0ULL;
+	if (units)
+		jrnl_comp_closure_own_units(t, entry->b_owner, units, g);
+	spin_unlock(&jh->b_state_lock);
+	kfree(o);
+}
+
 static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, struct buffer_head *bh,
 				       unsigned int offset, unsigned int length,
 				       enum dirty_kind kind, unsigned int first, unsigned int count)
@@ -1893,6 +1944,9 @@ static int __jrnl_comp_jbd2_journal_dirty_metadata(jrnl_comp_handle_t *handle, s
 		spin_unlock(&jh->b_state_lock);
 	}
 marked:
+	if (jrnl_comp_closure_tracking(transaction))
+		closure_own(handle, jh, jh->b_jh_entry[ver_tid], bh, offset, length, kind,
+			    first, count);
 	if (READ_ONCE(shard_shadow))
 		shard_shadow_account(handle, jh, transaction, offset, length);
 	if (jh->b_jh_entry[ver_tid]->b_modified == 1) {

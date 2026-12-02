@@ -551,6 +551,8 @@ struct jrnl_comp_jbd2_journal_handle
 	 * Set by the filesystem; diagnostic only.
 	 */
 	u32			h_shard;
+	/* Closure group of this handle in h_transaction (0: none). */
+	u32			h_group;
 	unsigned int		h_shard_cross:	1;
 };
 
@@ -624,6 +626,18 @@ struct jrnl_comp_transaction_s
 	unsigned int t_subblock_granularity;
 	/* Bit records and unlogged derivable blocks (SUBBLOCK_DERIVE). */
 	bool t_subblock_derive;
+	/*
+	 * Closure tracking (closure.c): union-find parents of the handles'
+	 * groups (NULL: not tracked), the last group handed out, and the
+	 * groups fsync callers asked this transaction to make durable.
+	 */
+	u32 *t_grp_parent;
+	atomic_t t_grp_next;
+	bool t_grp_overflow;
+	spinlock_t t_seed_lock;
+	u32 t_seeds[16];
+	unsigned int t_nseeds;
+	bool t_seed_overflow;
 	/* Sources packed into containers; their shadows are never submitted. */
 	unsigned int t_subblock_packed;
 	unsigned int t_jrnl_comp_cjfs_depth;
@@ -1749,6 +1763,16 @@ extern int	 jrnl_comp_jbd2_journal_get_undo_access(jrnl_comp_handle_t *, struct 
 void		 jrnl_comp_jbd2_journal_set_triggers(struct buffer_head *,
 					   struct jrnl_comp_jbd2_buffer_trigger_type *type);
 extern int	 jrnl_comp_jbd2_journal_dirty_metadata (jrnl_comp_handle_t *, struct buffer_head *);
+/*
+ * Closure tracking: a record naming the handle's group in its transaction, for
+ * the filesystem to keep per inode, and the call an fsync makes with it.
+ */
+static inline u64 jrnl_comp_jbd2_closure_rec(jrnl_comp_handle_t *handle)
+{
+	return handle->h_group ?
+		((u64)handle->h_transaction->t_tid << 32) | handle->h_group : 0;
+}
+extern void jrnl_comp_jbd2_closure_seed(jrnl_comp_journal_t *journal, u64 rec);
 extern int jrnl_comp_jbd2_journal_dirty_bits(jrnl_comp_handle_t *, struct buffer_head *,
 					      unsigned int first, unsigned int count);
 extern int jrnl_comp_jbd2_journal_dirty_derived(jrnl_comp_handle_t *, struct buffer_head *,

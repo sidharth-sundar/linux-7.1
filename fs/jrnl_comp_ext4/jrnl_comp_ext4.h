@@ -1182,6 +1182,8 @@ struct jrnl_comp_ext4_inode_info {
 	 */
 	jrnl_comp_tid_t i_sync_tid;
 	jrnl_comp_tid_t i_datasync_tid;
+	/* Journal closure tracking: transaction and group that last updated this inode. */
+	u64 i_closure_rec;
 
 #ifdef CONFIG_QUOTA
 	struct dquot __rcu *i_dquot[MAXQUOTAS];

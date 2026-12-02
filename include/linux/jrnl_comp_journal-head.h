@@ -139,6 +139,22 @@ struct jrnl_comp_journal_head {
 	unsigned long long b_shard_mask;
 };
 
+/*
+ * Closure tracking: the group (of the running transaction b_owner_tid) that
+ * owns each 64-byte unit and each run of changed bitmap bits. Owners merge
+ * when another group touches the same unit or bit. [b_state_lock]
+ */
+struct jrnl_comp_jbd2_owner {
+	u32 unit[64];
+	u32 bits_any;		/* runs overflowed: all touched bits belong here */
+	bool untracked;		/* touched by a handle without a group */
+	u16 nr;
+	struct {
+		u16 first, count;
+		u32 grp;
+	} run[32];
+};
+
 /* JRNL_COMP_CJFS-MVSP */
 struct b_jh_entry {
 	/* Dirty 64-byte units for this version, protected by b_state_lock. */
@@ -162,6 +178,9 @@ struct b_jh_entry {
 	unsigned char *b_derive_bits;
 	jrnl_comp_tid_t b_derive_tid;
 	unsigned int b_derive_state;
+	/* Closure tracking, valid while b_owner_tid is the version's tid. */
+	struct jrnl_comp_jbd2_owner *b_owner;
+	jrnl_comp_tid_t b_owner_tid;
 	/* Set until this version's journal I/O has completed. */
 	unsigned long b_io_state;
 	unsigned 				b_jlist;

@@ -15,6 +15,7 @@
 #include <linux/jrnl_comp_jbd2.h>
 #include "interval_diag.h"
 #include "subblock.h"
+#include "closure.h"
 #include "flush_inline.h"
 #include <trace/events/jrnl_comp_cjfs.h>
 #include <linux/errno.h>
@@ -1058,6 +1059,7 @@ void jrnl_comp_jbd2_journal_commit_transaction(jrnl_comp_journal_t *journal)
 	stats.run.rs_locked = jrnl_comp_jbd2_time_diff(stats.run.rs_locked,
 					     stats.run.rs_flushing);
 
+	jrnl_comp_closure_commit_stats(commit_transaction);
 	commit_transaction->t_state = T_FLUSH;
 	journal->j_committing_transaction = commit_transaction;
 	journal->j_running_transaction = NULL;
@@ -2068,6 +2070,7 @@ op_coalescing:
 						run.rs_locked,
 					     commit_transaction->stats.run.rs_flushing);
 
+	jrnl_comp_closure_commit_stats(commit_transaction);
 	commit_transaction->t_state = T_FLUSH;
 	journal->j_committing_transaction = commit_transaction;
 	journal->j_running_transaction = NULL;

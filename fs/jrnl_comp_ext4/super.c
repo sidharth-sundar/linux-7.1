@@ -1426,6 +1426,7 @@ static struct inode *jrnl_comp_ext4_alloc_inode(struct super_block *sb)
 	spin_lock_init(&ei->i_completed_io_lock);
 	ei->i_sync_tid = 0;
 	ei->i_datasync_tid = 0;
+	ei->i_closure_rec = 0;
 	INIT_WORK(&ei->i_rsv_conversion_work, jrnl_comp_ext4_end_io_rsv_work);
 	jrnl_comp_ext4_fc_init_inode(&ei->vfs_inode);
 	spin_lock_init(&ei->i_fc_lock);
