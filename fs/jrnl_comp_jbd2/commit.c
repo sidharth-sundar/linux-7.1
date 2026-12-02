@@ -1064,7 +1064,9 @@ void jrnl_comp_jbd2_journal_commit_transaction(jrnl_comp_journal_t *journal)
 	journal->j_committing_transaction = commit_transaction;
 	journal->j_running_transaction = NULL;
 	start_time = ktime_get();
-	commit_transaction->t_log_start = journal->j_head;
+	/* Fsync records written while it ran are the start of its log. */
+	commit_transaction->t_log_start = commit_transaction->t_closure_logged ?
+		commit_transaction->t_closure_log_start : journal->j_head;
 	wake_up_all(&journal->j_wait_transaction_locked);
 	write_unlock(&journal->j_state_lock);
 
@@ -2075,7 +2077,9 @@ op_coalescing:
 	journal->j_committing_transaction = commit_transaction;
 	journal->j_running_transaction = NULL;
 	commit_transaction->t_commit_start_time = ktime_get();
-	commit_transaction->t_log_start = journal->j_head;
+	/* Fsync records written while it ran are the start of its log. */
+	commit_transaction->t_log_start = commit_transaction->t_closure_logged ?
+		commit_transaction->t_closure_log_start : journal->j_head;
 	/*
 	 * Admission waiters are exclusive. Wake all of them when the running
 	 * transaction becomes available again: ordered-data submission below

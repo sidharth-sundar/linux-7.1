@@ -1321,7 +1321,9 @@ int jrnl_comp_jbd2_journal_get_log_tail(jrnl_comp_journal_t *journal, jrnl_comp_
 		*block = transaction->t_log_start;
 	} else if ((transaction = journal->j_running_transaction) != NULL) {
 		*tid = transaction->t_tid;
-		*block = journal->j_head;
+		/* Its fsync records are already in the log and must stay there. */
+		*block = transaction->t_closure_logged ? transaction->t_closure_log_start :
+			 journal->j_head;
 	} else {
 		*tid = journal->j_transaction_sequence;
 		*block = journal->j_head;
@@ -2219,6 +2221,7 @@ static int journal_reset(jrnl_comp_journal_t *journal)
 	jrnl_comp_jbd2_clear_feature_subblock(journal);
 	jrnl_comp_jbd2_clear_feature_subblock_commit(journal);
 	jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
+	jrnl_comp_jbd2_clear_feature_subblock_fsync(journal);
 
 	/*
 	 * As a special case, if the on-disk copy is already marked as needing
@@ -2379,6 +2382,7 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 	bool had_subblock = false;
 	bool had_subblock_commit = false;
 	bool had_subblock_derive = false;
+	bool had_subblock_fsync = false;
 
 	BUG_ON(!mutex_is_locked(&journal->j_checkpoint_mutex));
 	lock_buffer(journal->j_sb_buffer);
@@ -2414,6 +2418,10 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 		jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
 		had_subblock_derive = true;
 	}
+	if (jrnl_comp_jbd2_has_feature_subblock_fsync(journal)) {
+		jrnl_comp_jbd2_clear_feature_subblock_fsync(journal);
+		had_subblock_fsync = true;
+	}
 	jrnl_comp_jbd2_write_superblock(journal, write_flags);
 
 	if (had_fast_commit)
@@ -2424,6 +2432,8 @@ static void jrnl_comp_jbd2_mark_journal_empty(jrnl_comp_journal_t *journal, blk_
 		jrnl_comp_jbd2_set_feature_subblock_commit(journal);
 	if (had_subblock_derive)
 		jrnl_comp_jbd2_set_feature_subblock_derive(journal);
+	if (had_subblock_fsync)
+		jrnl_comp_jbd2_set_feature_subblock_fsync(journal);
 
 	/* Log is empty */
 	write_lock(&journal->j_state_lock);

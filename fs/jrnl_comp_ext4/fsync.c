@@ -114,8 +114,23 @@ static int jrnl_comp_ext4_fsync_journal(struct inode *inode, bool datasync,
 	jrnl_comp_journal_t *journal = JRNL_COMP_EXT4_SB(inode->i_sb)->s_journal;
 	jrnl_comp_tid_t commit_tid = datasync ? ei->i_datasync_tid : ei->i_sync_tid;
 
+	u64 rec = READ_ONCE(ei->i_closure_rec);
+
 	/* Closure tracking: name the group the commit must include for this inode. */
-	jrnl_comp_jbd2_closure_seed(journal, READ_ONCE(ei->i_closure_rec));
+	jrnl_comp_jbd2_closure_seed(journal, rec);
+
+	/*
+	 * Closure fsync: if the inode's last update is in the running
+	 * transaction (for a regular file, the one this fsync needs), write
+	 * only its closure as an fsync record. The record is written with
+	 * PREFLUSH|FUA after the closure's data, so no further flush is due.
+	 */
+	if (rec && (rec >> 32) == commit_tid &&
+	    test_opt(inode->i_sb, DATA_FLAGS) == JRNL_COMP_EXT4_MOUNT_ORDERED_DATA &&
+	    !jrnl_comp_jbd2_closure_fsync(journal, rec)) {
+		*needs_barrier = false;
+		return 0;
+	}
 
 	/*
 	 * Fastcommit does not really support fsync on directories or other

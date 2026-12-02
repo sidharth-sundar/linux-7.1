@@ -10,7 +10,10 @@
 #include <linux/moduleparam.h>
 #include <linux/slab.h>
 #include <linux/mm.h>
+#include <linux/highmem.h>
+#include <linux/buffer_head.h>
 #include "closure.h"
+#include "subblock.h"
 
 static bool closure_track;
 module_param(closure_track, bool, 0644);
@@ -276,6 +279,24 @@ next:
 }
 
 /*
+ * The filesystem updated an inode under handle: merge the handle's group with
+ * the group recorded for the inode if both are in the same transaction, so the
+ * record names every group that updated the inode there, then record the
+ * handle's group.
+ */
+void jrnl_comp_jbd2_closure_note(jrnl_comp_handle_t *handle, u64 *rec)
+{
+	u64 old = READ_ONCE(*rec), now = jrnl_comp_jbd2_closure_rec(handle);
+
+	if (!now)
+		return;
+	if (old >> 32 == now >> 32 && (u32)old)
+		jrnl_comp_closure_union(handle->h_transaction, (u32)old, (u32)now);
+	WRITE_ONCE(*rec, now);
+}
+EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_closure_note);
+
+/*
  * An fsync names the group that last updated its inode (rec from
  * jrnl_comp_jbd2_closure_rec). If that transaction is still running, the
  * group joins its seeds. More than t_seeds holds: the closure is everything.
@@ -308,3 +329,355 @@ void jrnl_comp_jbd2_closure_seed(jrnl_comp_journal_t *journal, u64 rec)
 	read_unlock(&journal->j_state_lock);
 }
 EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_closure_seed);
+
+/*
+ * Closure fsync records (parameter closure_fsync, journal feature
+ * SUBBLOCK_FSYNC). An fsync whose inode was last updated in the running
+ * transaction T writes the closure of that update as one type-8 container
+ * instead of committing T. Everything runs under j_commit_run_mutex, so
+ * records and commits reach the log in the order their contents were taken,
+ * and only while no other transaction is committing or flushing: then every
+ * buffer T changed is on T's lists (none waits to be refiled from an older
+ * transaction) and every earlier log block is durable.
+ *   1. with updates locked out and no handle running, collect the closure's
+ *      units (from the live buffers, after their commit triggers) and bitmap
+ *      bits into a container, and pin the closure's ordered-data inodes;
+ *   2. with updates allowed again, write and wait for those inodes' data
+ *      (as a commit does under the same mutex);
+ *   3. with T still running, allocate the next log block and write the
+ *      container with PREFLUSH|FUA.
+ * T keeps running and later commits everything, the closure again included.
+ * Until T is checkpointed, the log tail stays at T's first record. The record
+ * is skipped (-EAGAIN: the caller commits as before) whenever any condition
+ * fails; a skip never leaves anything behind.
+ */
+enum {
+	CF_RECORDS, CF_RECORD_BYTES, CF_SOURCES, CF_DATA_INODES,
+	CF_SKIP_OFF, CF_SKIP_STATE, CF_SKIP_UNTRACKED, CF_SKIP_FULL, CF_SKIP_FIT,
+	CF_SKIP_EMPTY, CF_SKIP_INODES, CF_SKIP_LATE, CF_SKIP_SPACE, CF_SKIP_DATA, CF_NR
+};
+static const char *const cf_names[CF_NR] = {
+	"records", "record_bytes", "sources", "data_inodes",
+	"skip_off", "skip_state", "skip_untracked", "skip_full", "skip_fit",
+	"skip_empty", "skip_inodes", "skip_late", "skip_space", "skip_data",
+};
+static atomic_long_t cf_stats[CF_NR];
+
+static int closure_fsync_stats_get(char *buf, const struct kernel_param *kp)
+{
+	int i, n = 0;
+
+	for (i = 0; i < CF_NR; i++)
+		n += sysfs_emit_at(buf, n, "%s%s %ld", i ? " " : "", cf_names[i],
+				   atomic_long_read(&cf_stats[i]));
+	return n + sysfs_emit_at(buf, n, "\n");
+}
+
+static int closure_fsync_stats_set(const char *val, const struct kernel_param *kp)
+{
+	int i;
+
+	for (i = 0; i < CF_NR; i++)
+		atomic_long_set(&cf_stats[i], 0);
+	return 0;
+}
+
+static const struct kernel_param_ops closure_fsync_stats_ops = {
+	.get = closure_fsync_stats_get,
+	.set = closure_fsync_stats_set,
+};
+module_param_cb(closure_fsync_stats, &closure_fsync_stats_ops, NULL, 0644);
+MODULE_PARM_DESC(closure_fsync_stats, "Fsync records written and skipped, by reason; write anything to reset");
+
+#define CF_MAX_INODES 16
+
+struct cf_ctx {
+	jrnl_comp_transaction_t *t;
+	u32 root;
+	unsigned int size;
+	unsigned char *container, *image, *touched;
+	struct inode *inodes[CF_MAX_INODES];
+	struct jrnl_comp_jbd2_inode *jinodes[CF_MAX_INODES];
+	unsigned int ninodes, sources;
+};
+
+static bool cf_in(struct cf_ctx *c, u32 g)
+{
+	return g && jrnl_comp_closure_find(c->t, g) == c->root;
+}
+
+/* Append jh's closure units and bits. 0, or a CF_SKIP_* reason. */
+static int cf_add_buffer(struct cf_ctx *c, struct jrnl_comp_journal_head *jh,
+			 struct b_jh_entry *e)
+{
+	struct jrnl_comp_jbd2_owner *o = e->b_owner;
+	struct buffer_head *bh = jrnl_comp_jh2bh(jh);
+	unsigned long long mask = 0;
+	bool bits = false;
+	unsigned int i;
+	char *src;
+
+	if (!o || e->b_owner_tid != c->t->t_tid || o->untracked)
+		return CF_SKIP_UNTRACKED;
+	for (i = 0; i < 64; i++)
+		if (cf_in(c, o->unit[i]))
+			mask |= 1ULL << i;
+	memset(c->touched, 0, c->size);
+	if (o->bits_any && cf_in(c, o->bits_any)) {
+		/* Every touched bit of the block belongs to this one group. */
+		if (!e->b_derive_bits || e->b_derive_tid != c->t->t_tid)
+			return CF_SKIP_UNTRACKED;
+		memcpy(c->touched, e->b_derive_bits, c->size);
+		bits = true;
+	}
+	for (i = 0; i < o->nr; i++) {
+		if (!cf_in(c, o->run[i].grp))
+			continue;
+		jrnl_comp_jbd2_sb_touch_bits(c->touched, o->run[i].first, o->run[i].count);
+		bits = true;
+	}
+	if (!mask && !bits)
+		return 0;
+	if (mask == ~0ULL || bh->b_size != c->size)
+		return CF_SKIP_FULL;
+	/* The live buffer holds T's state: no handle runs and T is not committing. */
+	src = kmap_local_folio(bh->b_folio, bh_offset(bh));
+	memcpy(c->image, src, c->size);
+	kunmap_local(src);
+	if (e->b_triggers)
+		jrnl_comp_jbd2_buffer_frozen_trigger(jh, c->image, e->b_triggers);
+	for (i = 0; i < 64;) {
+		unsigned int first;
+
+		if (!(mask & (1ULL << i))) {
+			i++;
+			continue;
+		}
+		first = i++;
+		while (i < 64 && (mask & (1ULL << i)))
+			i++;
+		if (jrnl_comp_jbd2_sb_append(c->container, c->size, bh->b_blocknr, first * 64,
+					     (i - first) * 64, c->image))
+			return CF_SKIP_FIT;
+	}
+	if (bits && jrnl_comp_jbd2_sb_append_bits(c->container, c->size, bh->b_blocknr,
+						  c->touched, c->image))
+		return CF_SKIP_FIT;
+	c->sources++;
+	return 0;
+}
+
+/*
+ * Step 1, under the update barrier and j_state_lock: fill the container and
+ * pin the closure's ordered-data inodes. 0 or a CF_SKIP_* reason.
+ */
+static int cf_collect(jrnl_comp_journal_t *journal, struct cf_ctx *c)
+{
+	jrnl_comp_transaction_t *t = c->t;
+	unsigned int slot = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(t);
+	struct jrnl_comp_journal_head *jh, *first;
+	struct jrnl_comp_jbd2_inode *jinode;
+	int reason = 0;
+
+	spin_lock(&journal->j_list_lock);
+	first = jh = t->t_buffers;
+	while (jh && !reason) {
+		struct b_jh_entry *e = jh->b_jh_entry[slot];
+
+		/*
+		 * No b_state_lock (it ranks above j_list_lock): no handle runs
+		 * and no other transaction commits, so nothing changes e.
+		 */
+		reason = cf_add_buffer(c, jh, e);
+		jh = e->b_tnext;
+		if (jh == first)
+			break;
+	}
+	list_for_each_entry(jinode, &t->t_inode_list, i_list) {
+		if (reason)
+			break;
+		if (!(jinode->i_flags & (JI_WRITE_DATA | JI_WAIT_DATA)))
+			continue;
+		/* A filer without a group (or another transaction's tag): flush it too. */
+		if (jinode->i_grp_tid == t->t_tid && jinode->i_grp && !cf_in(c, jinode->i_grp))
+			continue;
+		if (c->ninodes == CF_MAX_INODES) {
+			reason = CF_SKIP_INODES;
+			break;
+		}
+		c->inodes[c->ninodes] = igrab(jinode->i_vfs_inode);
+		if (!c->inodes[c->ninodes])
+			continue;	/* being evicted: its data is no longer ours to order */
+		c->jinodes[c->ninodes++] = jinode;
+	}
+	spin_unlock(&journal->j_list_lock);
+	if (!reason && !c->sources)
+		reason = CF_SKIP_EMPTY;
+	return reason;
+}
+
+static void cf_release_inodes(struct cf_ctx *c)
+{
+	while (c->ninodes)
+		iput(c->inodes[--c->ninodes]);
+}
+
+int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
+{
+	jrnl_comp_tid_t tid = rec >> 32;
+	u32 g = (u32)rec;
+	struct cf_ctx c = { .size = journal->j_blocksize };
+	jrnl_comp_transaction_t *t;
+	unsigned long logblk;
+	unsigned long long blocknr;
+	struct buffer_head *bh;
+	struct timespec64 now;
+	blk_opf_t flags = REQ_OP_WRITE | REQ_SYNC;
+	unsigned int i;
+	int reason = 0, err;
+	bool flushed;
+
+	if (!g || !journal->j_subblock_fsync || !journal->j_subblock_granularity ||
+	    !jrnl_comp_jbd2_has_feature_subblock_fsync(journal) ||
+	    !jrnl_comp_jbd2_has_feature_csum3(journal) ||
+	    !jrnl_comp_jbd2_sb_size_valid(journal->j_blocksize) || current->journal_info) {
+		atomic_long_inc(&cf_stats[CF_SKIP_OFF]);
+		return -EAGAIN;
+	}
+	c.container = kmalloc(c.size, GFP_NOFS);
+	c.image = kmalloc(c.size, GFP_NOFS);
+	c.touched = kmalloc(c.size, GFP_NOFS);
+	if (!c.container || !c.image || !c.touched) {
+		reason = CF_SKIP_STATE;
+		goto out_free;
+	}
+
+	mutex_lock(&journal->j_commit_run_mutex);
+	/*
+	 * Step 1: a moment with no handle running in T. Only the barrier count:
+	 * jrnl_comp_jbd2_journal_lock_updates() also takes j_barrier, whose
+	 * holders (freeze, reconfiguration) wait for commits, which need the
+	 * mutex held here. j_state_lock stays held from the last t_updates check
+	 * through the collection, so no reserved handle starts either.
+	 */
+	write_lock(&journal->j_state_lock);
+	++journal->j_barrier_count;
+	jrnl_comp_jbd2_journal_wait_updates(journal);
+	t = journal->j_running_transaction;
+	if (!t || t->t_tid != tid || t->t_state != T_RUNNING || atomic_read(&t->t_updates) ||
+	    journal->j_committing_transaction || journal->j_flushing_transactions ||
+	    journal->j_commit_sequence != journal->j_flush_sequence ||
+	    !jrnl_comp_closure_tracking(t) || READ_ONCE(t->t_grp_overflow) ||
+	    t->t_subblock_granularity != journal->j_subblock_granularity ||
+	    is_journal_aborted(journal)) {
+		reason = CF_SKIP_STATE;
+	} else {
+		c.t = t;
+		c.root = jrnl_comp_closure_find(t, g);
+		jrnl_comp_jbd2_sb_init_type(c.container, c.size, tid, t->t_subblock_granularity,
+					    JRNL_COMP_JBD2_SB_FSYNC_TYPE);
+		reason = cf_collect(journal, &c);
+	}
+	--journal->j_barrier_count;
+	write_unlock(&journal->j_state_lock);
+	wake_up_all(&journal->j_wait_transaction_locked);
+	if (reason)
+		goto out_inodes;
+
+	/* Step 2: the closure's ordered data, before the record. */
+	for (i = 0; i < c.ninodes; i++) {
+		err = journal->j_submit_inode_data_buffers ?
+			journal->j_submit_inode_data_buffers(c.jinodes[i]) : 0;
+		if (!err && journal->j_finish_inode_data_buffers)
+			err = journal->j_finish_inode_data_buffers(c.jinodes[i]);
+		if (err) {
+			reason = CF_SKIP_DATA;
+			goto out_inodes;
+		}
+	}
+
+	/* Step 3: the record, after every earlier log write is durable. */
+	read_lock(&journal->j_state_lock);
+	flushed = journal->j_flags & JRNL_COMP_JBD2_FLUSHED;
+	read_unlock(&journal->j_state_lock);
+	if (flushed) {
+		/*
+		 * The log was empty: point the journal superblock at the tail
+		 * first, as a commit does. The record's PREFLUSH makes this
+		 * write durable before the record.
+		 */
+		mutex_lock_io(&journal->j_checkpoint_mutex);
+		jrnl_comp_jbd2_journal_update_sb_log_tail(journal, journal->j_tail_sequence,
+							  journal->j_tail, REQ_SYNC);
+		mutex_unlock(&journal->j_checkpoint_mutex);
+	}
+	write_lock(&journal->j_state_lock);
+	if (journal->j_running_transaction != c.t || c.t->t_state != T_RUNNING ||
+	    journal->j_committing_transaction || journal->j_flushing_transactions ||
+	    journal->j_commit_sequence != journal->j_flush_sequence ||
+	    (journal->j_flags & JRNL_COMP_JBD2_FLUSHED) || is_journal_aborted(journal) ||
+	    (flushed && journal->j_tail_sequence != c.t->t_tid) ||
+	    !(journal->j_flags & JRNL_COMP_JBD2_BARRIER)) {
+		reason = CF_SKIP_LATE;
+	} else if (jrnl_comp_jbd2_log_space_left(journal) <=
+		   atomic_read(&c.t->t_outstanding_credits) + 8) {
+		reason = CF_SKIP_SPACE;
+	} else {
+		logblk = journal->j_head;
+		if (!c.t->t_closure_logged) {
+			c.t->t_closure_logged = true;
+			c.t->t_closure_log_start = logblk;
+		}
+	}
+	write_unlock(&journal->j_state_lock);
+	if (reason)
+		goto out_inodes;
+	err = jrnl_comp_jbd2_journal_next_log_block(journal, &blocknr);
+	bh = err ? NULL : __getblk(journal->j_dev, blocknr, journal->j_blocksize);
+	if (!bh) {
+		mutex_unlock(&journal->j_commit_run_mutex);
+		jrnl_comp_jbd2_journal_abort(journal, -EIO);
+		cf_release_inodes(&c);
+		err = -EIO;
+		goto out_free_err;
+	}
+	ktime_get_coarse_real_ts64(&now);
+	jrnl_comp_jbd2_sb_put32(c.container + JRNL_COMP_JBD2_SB_TIME_OFFSET, (u32)now.tv_sec);
+	lock_buffer(bh);
+	memcpy(bh->b_data, c.container, c.size);
+	jrnl_comp_jbd2_subblock_set_csum(journal, bh);
+	clear_buffer_dirty(bh);
+	set_buffer_uptodate(bh);
+	get_bh(bh);
+	bh->b_end_io = end_buffer_write_sync;
+	if (journal->j_flags & JRNL_COMP_JBD2_BARRIER)
+		flags |= REQ_PREFLUSH | REQ_FUA;
+	submit_bh(flags, bh);
+	wait_on_buffer(bh);
+	err = buffer_uptodate(bh) ? 0 : -EIO;
+	brelse(bh);
+	mutex_unlock(&journal->j_commit_run_mutex);
+	if (err)
+		jrnl_comp_jbd2_journal_abort(journal, err);
+	cf_release_inodes(&c);
+	if (!err) {
+		atomic_long_inc(&cf_stats[CF_RECORDS]);
+		atomic_long_add(jrnl_comp_jbd2_sb_get16(c.container + 16), &cf_stats[CF_RECORD_BYTES]);
+		atomic_long_add(c.sources, &cf_stats[CF_SOURCES]);
+		atomic_long_add(i, &cf_stats[CF_DATA_INODES]);
+	}
+	goto out_free_err;
+
+out_inodes:
+	mutex_unlock(&journal->j_commit_run_mutex);
+	cf_release_inodes(&c);
+out_free:
+	atomic_long_inc(&cf_stats[reason ?: CF_SKIP_STATE]);
+	err = -EAGAIN;
+out_free_err:
+	kfree(c.container);
+	kfree(c.image);
+	kfree(c.touched);
+	return err;
+}
+EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_closure_fsync);

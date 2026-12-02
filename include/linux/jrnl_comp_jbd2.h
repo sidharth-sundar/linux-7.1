@@ -301,6 +301,12 @@ typedef struct journal_superblock_s
  * Set and cleared with SUBBLOCK when derive is configured.
  */
 #define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_DERIVE	0x20000000U
+/*
+ * Private: the log may hold fsync records (container type 8) of transactions
+ * that never committed. Set and cleared with SUBBLOCK when closure fsync is
+ * configured.
+ */
+#define JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_FSYNC	0x10000000U
 
 /* See "journal feature predicate functions" below */
 
@@ -315,7 +321,8 @@ typedef struct journal_superblock_s
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_FAST_COMMIT | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK | \
 					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_COMMIT | \
-					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_DERIVE)
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_DERIVE | \
+					JRNL_COMP_JBD2_FEATURE_INCOMPAT_SUBBLOCK_FSYNC)
 
 #ifdef __KERNEL__
 
@@ -447,6 +454,13 @@ struct jrnl_comp_jbd2_inode {
 	 * @i_flags: Flags of inode [j_list_lock]
 	 */
 	unsigned long i_flags;
+
+	/*
+	 * Closure tracking: the group of the handles that filed this inode in
+	 * transaction i_grp_tid (merged when several did), or 0. [j_list_lock]
+	 */
+	u32 i_grp;
+	jrnl_comp_tid_t i_grp_tid;
 
 	/**
 	 * @i_dirty_start_page:
@@ -638,6 +652,13 @@ struct jrnl_comp_transaction_s
 	u32 t_seeds[16];
 	unsigned int t_nseeds;
 	bool t_seed_overflow;
+	/*
+	 * Fsync records written for this transaction while it ran: the log
+	 * block of the first, which the log tail must not pass until the
+	 * transaction itself is checkpointed. [j_state_lock]
+	 */
+	bool t_closure_logged;
+	unsigned long t_closure_log_start;
 	/* Sources packed into containers; their shadows are never submitted. */
 	unsigned int t_subblock_packed;
 	unsigned int t_jrnl_comp_cjfs_depth;
@@ -906,6 +927,8 @@ struct jrnl_comp_journal_s
 	unsigned int j_subblock_pending_granularity;
 	/* Derive mode, fixed at reconfiguration with the granularity. */
 	bool j_subblock_derive;
+	/* Closure fsync records, fixed at reconfiguration with the granularity. */
+	bool j_subblock_fsync;
 	/* Derived bits and unlogged derivable blocks, as counted at commit. */
 	u64 j_subblock_bit_records, j_subblock_derived_unlogged;
 	/*
@@ -1600,6 +1623,7 @@ JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(fast_commit,	FAST_COMMIT)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock,	SUBBLOCK)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_commit,	SUBBLOCK_COMMIT)
 JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_derive,	SUBBLOCK_DERIVE)
+JRNL_COMP_JBD2_FEATURE_INCOMPAT_FUNCS(subblock_fsync,	SUBBLOCK_FSYNC)
 
 /* Journal high priority write IO operation flags */
 #define JRNL_COMP_JBD2_JOURNAL_REQ_FLAGS		(REQ_META | REQ_SYNC | REQ_IDLE)
@@ -1773,6 +1797,8 @@ static inline u64 jrnl_comp_jbd2_closure_rec(jrnl_comp_handle_t *handle)
 		((u64)handle->h_transaction->t_tid << 32) | handle->h_group : 0;
 }
 extern void jrnl_comp_jbd2_closure_seed(jrnl_comp_journal_t *journal, u64 rec);
+extern void jrnl_comp_jbd2_closure_note(jrnl_comp_handle_t *handle, u64 *rec);
+extern int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec);
 extern int jrnl_comp_jbd2_journal_dirty_bits(jrnl_comp_handle_t *, struct buffer_head *,
 					      unsigned int first, unsigned int count);
 extern int jrnl_comp_jbd2_journal_dirty_derived(jrnl_comp_handle_t *, struct buffer_head *,

@@ -30,6 +30,16 @@ module_param(subblock_derive, bool, 0644);
 MODULE_PARM_DESC(subblock_derive,
 		 "Log bitmap changes as bit records and derive group descriptors at replay (needs sub-block logging)");
 
+/*
+ * Experimental: an fsync whose inode's closure (closure.c) fits in one block
+ * writes it as an fsync record instead of committing the running transaction.
+ * Needs closure_track. Read when the journal is reconfigured.
+ */
+static bool closure_fsync;
+module_param(closure_fsync, bool, 0644);
+MODULE_PARM_DESC(closure_fsync,
+		 "Write an fsync's closure as an fsync record instead of committing (needs sub-block logging and closure_track)");
+
 static bool jrnl_comp_cjfs_depth_admitted(jrnl_comp_journal_t *journal)
 {
  unsigned int depth = journal->j_jrnl_comp_cjfs_pending_depth;
@@ -126,6 +136,12 @@ int jrnl_comp_jbd2_jrnl_comp_cjfs_reconfigure(jrnl_comp_journal_t *journal)
    jrnl_comp_jbd2_set_feature_subblock_derive(journal);
   else
    jrnl_comp_jbd2_clear_feature_subblock_derive(journal);
+  journal->j_subblock_fsync = journal->j_subblock_pending_granularity &&
+   READ_ONCE(closure_fsync);
+  if (journal->j_subblock_fsync)
+   jrnl_comp_jbd2_set_feature_subblock_fsync(journal);
+  else
+   jrnl_comp_jbd2_clear_feature_subblock_fsync(journal);
   journal->j_subblock_granularity = journal->j_subblock_pending_granularity;
   unlock_buffer(journal->j_sb_buffer);
  }

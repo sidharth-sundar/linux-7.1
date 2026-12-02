@@ -36,6 +36,15 @@ struct recovery_info
 	int		nr_replays;
 	int		nr_revokes;
 	int		nr_revoke_hits;
+
+	/*
+	 * Fsync records (type 8) at the start of the transaction that ends
+	 * the log (end_transaction, never committed): PASS_SCAN counts them,
+	 * PASS_REPLAY applies them past end_transaction.
+	 */
+	bool		fsync_tail_valid;
+	jrnl_comp_tid_t	fsync_tail_tid;
+	unsigned int	fsync_tail_count;
 };
 
 static int do_one_pass(jrnl_comp_journal_t *journal,
@@ -690,6 +699,8 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 	__u32			crc32_sum = ~0; /* Transactional Checksums */
 	bool			need_check_commit_time = false;
 	__u64			last_trans_commit_time = 0, commit_time;
+	unsigned int		fsync_tail_left = 0;
+	bool			in_fsync_tail = false;
 
 	/*
 	 * First thing is to establish what we expect to find in the log
@@ -703,6 +714,9 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 	head_block = next_log_block;
 
 	first_commit_ID = next_commit_ID;
+	if (pass == PASS_REPLAY && info->fsync_tail_valid &&
+	    info->fsync_tail_tid == info->end_transaction)
+		fsync_tail_left = info->fsync_tail_count;
 	if (pass == PASS_SCAN)
 		info->start_transaction = first_commit_ID;
 	else if (pass == PASS_REVOKE) {
@@ -747,9 +761,13 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 		 * check right now that we haven't gone past the end of
 		 * the log. */
 
-		if (pass != PASS_SCAN)
-			if (tid_geq(next_commit_ID, info->end_transaction))
+		if (pass != PASS_SCAN &&
+		    tid_geq(next_commit_ID, info->end_transaction)) {
+			/* Past the last commit only its fsync records replay. */
+			if (!fsync_tail_left || next_commit_ID != info->end_transaction)
 				break;
+			in_fsync_tail = true;
+		}
 
 		jrnl_comp_jbd2_debug(2, "Scanning for sequence ID %u at %lu/%lu\n",
 			  next_commit_ID, next_log_block, journal->j_last);
@@ -791,7 +809,49 @@ static int do_one_pass(jrnl_comp_journal_t *journal,
 		 * all of the sequence number checks.  What are we going
 		 * to do with it?  That depends on the pass... */
 
+		if (in_fsync_tail && blocktype != JRNL_COMP_JBD2_SB_FSYNC_TYPE)
+			break;
+
 		switch(blocktype) {
+		case JRNL_COMP_JBD2_SB_FSYNC_TYPE:
+			if (!jrnl_comp_jbd2_has_feature_subblock(journal) ||
+			    !jrnl_comp_jbd2_has_feature_subblock_fsync(journal) ||
+			    !jrnl_comp_jbd2_has_feature_csum3(journal)) {
+				err = -EFSCORRUPTED;
+				goto failed;
+			}
+			/*
+			 * Written and made durable while its transaction ran,
+			 * before any other block of it: a torn one ends the log.
+			 */
+			if (jrnl_comp_jbd2_subblock_validate_type(journal, bh, next_commit_ID,
+						JRNL_COMP_JBD2_SB_FSYNC_TYPE)) {
+				if (pass != PASS_SCAN) {
+					err = -EFSBADCRC;
+					goto failed;
+				}
+				goto done;
+			}
+			if (pass == PASS_SCAN) {
+				if (need_check_commit_time)
+					goto done;
+				if (!info->fsync_tail_valid ||
+				    info->fsync_tail_tid != next_commit_ID) {
+					info->fsync_tail_valid = true;
+					info->fsync_tail_tid = next_commit_ID;
+					info->fsync_tail_count = 0;
+				}
+				info->fsync_tail_count++;
+				head_block = next_log_block;
+			} else if (pass == PASS_REPLAY) {
+				err = jrnl_comp_jbd2_replay_subblocks(journal, info, bh, next_commit_ID);
+				if (err)
+					goto failed;
+				if (in_fsync_tail && !--fsync_tail_left)
+					goto done;
+			}
+			/* Not a commit: the transaction continues. */
+			continue;
 		case JRNL_COMP_JBD2_SB_TYPE:
 			if (!jrnl_comp_jbd2_has_feature_subblock(journal) ||
 			    !jrnl_comp_jbd2_has_feature_csum3(journal)) {

@@ -19,6 +19,15 @@
  * (seconds, low 32 bits) instead of a reserved zero.
  */
 #define JRNL_COMP_JBD2_SB_COMMIT_TYPE 7U
+/*
+ * Fsync record (journal feature SUBBLOCK_FSYNC): the same layout as type 7,
+ * written while its transaction is still running. Its sequence is that
+ * transaction's; it holds the ranges and bits of the handles an fsync needed
+ * (their closure) as they were when no handle was running. A valid checksum
+ * makes it durable on its own: replay applies it in log order even if its
+ * transaction never commits, and it does not end that transaction.
+ */
+#define JRNL_COMP_JBD2_SB_FSYNC_TYPE 8U
 #define JRNL_COMP_JBD2_SB_VERSION 1U
 #define JRNL_COMP_JBD2_SB_TIME_OFFSET 20U
 #define JRNL_COMP_JBD2_SB_CSUM_OFFSET 24U
@@ -86,7 +95,8 @@ static inline int jrnl_comp_jbd2_sb_granularity_valid(unsigned int granularity)
 
 static inline int jrnl_comp_jbd2_sb_type_valid(unsigned int type)
 {
-	return type == JRNL_COMP_JBD2_SB_TYPE || type == JRNL_COMP_JBD2_SB_COMMIT_TYPE;
+	return type == JRNL_COMP_JBD2_SB_TYPE || type == JRNL_COMP_JBD2_SB_COMMIT_TYPE ||
+	       type == JRNL_COMP_JBD2_SB_FSYNC_TYPE;
 }
 
 /* Caller provides exactly one writable filesystem block. */

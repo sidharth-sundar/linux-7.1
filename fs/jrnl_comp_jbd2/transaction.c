@@ -3485,6 +3485,17 @@ static int jrnl_comp_jbd2_journal_file_inode(jrnl_comp_handle_t *handle, struct 
 		WRITE_ONCE(jinode->i_dirty_start_page, start_page);
 	}
 
+	if (jrnl_comp_closure_tracking(transaction)) {
+		if (jinode->i_grp_tid != transaction->t_tid) {
+			jinode->i_grp_tid = transaction->t_tid;
+			jinode->i_grp = handle->h_group;
+		} else if (jinode->i_grp && handle->h_group) {
+			jrnl_comp_closure_union(transaction, jinode->i_grp, handle->h_group);
+		} else {
+			jinode->i_grp = 0;	/* a filer without a group: always flushed */
+		}
+	}
+
 	/* Is inode already attached where we need it? */
 	if (jinode->i_transaction == transaction ||
 	    jinode->i_next_transaction == transaction)

@@ -380,7 +380,7 @@ static inline void jrnl_comp_ext4_update_inode_fsync_trans(jrnl_comp_handle_t *h
 		if (datasync)
 			ei->i_datasync_tid = handle->h_transaction->t_tid;
 		if (handle->h_group)
-			WRITE_ONCE(ei->i_closure_rec, jrnl_comp_jbd2_closure_rec(handle));
+			jrnl_comp_jbd2_closure_note(handle, &ei->i_closure_rec);
 	}
 }
 
