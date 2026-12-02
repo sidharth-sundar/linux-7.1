@@ -379,12 +379,13 @@ EXPORT_SYMBOL_GPL(jrnl_comp_jbd2_closure_seed);
 enum {
 	CF_RECORDS, CF_RECORD_BYTES, CF_SOURCES, CF_DATA_INODES,
 	CF_SKIP_OFF, CF_SKIP_STATE, CF_SKIP_UNTRACKED, CF_SKIP_FULL, CF_SKIP_FIT,
-	CF_SKIP_EMPTY, CF_SKIP_INODES, CF_SKIP_LATE, CF_SKIP_SPACE, CF_SKIP_DATA, CF_NR
+	CF_SKIP_EMPTY, CF_SKIP_INODES, CF_SKIP_LATE, CF_SKIP_SPACE, CF_SKIP_DATA, CF_SKIP_INVALIDATE,
+	CF_NR
 };
 static const char *const cf_names[CF_NR] = {
 	"records", "record_bytes", "sources", "data_inodes",
 	"skip_off", "skip_state", "skip_untracked", "skip_full", "skip_fit",
-	"skip_empty", "skip_inodes", "skip_late", "skip_space", "skip_data",
+	"skip_empty", "skip_inodes", "skip_late", "skip_space", "skip_data", "skip_invalidate",
 };
 static atomic_long_t cf_stats[CF_NR];
 
@@ -424,6 +425,7 @@ struct cf_ctx {
 	struct inode *inodes[CF_MAX_INODES];
 	struct jrnl_comp_jbd2_inode *jinodes[CF_MAX_INODES];
 	unsigned int ninodes, sources;
+	struct inode *unlocked;	/* grabbed but its invalidate lock was busy */
 };
 
 static bool cf_in(struct cf_ctx *c, u32 g)
@@ -533,6 +535,17 @@ static int cf_collect(jrnl_comp_journal_t *journal, struct cf_ctx *c)
 		c->inodes[c->ninodes] = igrab(jinode->i_vfs_inode);
 		if (!c->inodes[c->ninodes])
 			continue;	/* being evicted: its data is no longer ours to order */
+		/*
+		 * Hold off page-cache invalidation (truncate, hole punch, which
+		 * drop pages before they start a handle) until the data is
+		 * written. Never wait here: an invalidator holding the lock may
+		 * be waiting for the barrier; fall back to a commit instead.
+		 */
+		if (!down_read_trylock(&c->inodes[c->ninodes]->i_mapping->invalidate_lock)) {
+			c->unlocked = c->inodes[c->ninodes];
+			reason = CF_SKIP_INVALIDATE;
+			break;
+		}
 		c->jinodes[c->ninodes++] = jinode;
 	}
 	spin_unlock(&journal->j_list_lock);
@@ -543,8 +556,16 @@ static int cf_collect(jrnl_comp_journal_t *journal, struct cf_ctx *c)
 
 static void cf_release_inodes(struct cf_ctx *c)
 {
-	while (c->ninodes)
-		iput(c->inodes[--c->ninodes]);
+	while (c->ninodes) {
+		struct inode *inode = c->inodes[--c->ninodes];
+
+		up_read(&inode->i_mapping->invalidate_lock);
+		iput(inode);
+	}
+	if (c->unlocked) {
+		iput(c->unlocked);
+		c->unlocked = NULL;
+	}
 }
 
 int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
