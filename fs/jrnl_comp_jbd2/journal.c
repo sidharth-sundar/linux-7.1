@@ -3619,6 +3619,8 @@ void jrnl_comp_jbd2_journal_init_jrnl_comp_jbd_inode(struct jrnl_comp_jbd2_inode
 	jinode->i_flags = 0;
 	jinode->i_dirty_start_page = 0;
 	jinode->i_dirty_end_page = 0;
+	jinode->i_grp = 0;
+	jinode->i_grp_tid = 0;
 	INIT_LIST_HEAD(&jinode->i_list);
 }
 

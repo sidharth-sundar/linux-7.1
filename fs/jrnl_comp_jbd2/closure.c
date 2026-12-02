@@ -98,7 +98,7 @@ u32 jrnl_comp_closure_find(jrnl_comp_transaction_t *t, u32 g)
 {
 	u32 p;
 
-	if (!g)
+	if (!g || WARN_ON_ONCE(g >= JRNL_COMP_CLOSURE_MAX_GROUPS))
 		return 0;
 	while ((p = READ_ONCE(t->t_grp_parent[g]))) {
 		u32 gp = READ_ONCE(t->t_grp_parent[p]);
@@ -114,7 +114,8 @@ u32 jrnl_comp_closure_find(jrnl_comp_transaction_t *t, u32 g)
 /* Link the larger root under the smaller; a lost race retries from the roots. */
 void jrnl_comp_closure_union(jrnl_comp_transaction_t *t, u32 a, u32 b)
 {
-	if (!a || !b)
+	if (!a || !b || WARN_ON_ONCE(a >= JRNL_COMP_CLOSURE_MAX_GROUPS ||
+				     b >= JRNL_COMP_CLOSURE_MAX_GROUPS))
 		return;
 	for (;;) {
 		u32 ra = jrnl_comp_closure_find(t, a), rb = jrnl_comp_closure_find(t, b);
@@ -128,11 +129,27 @@ void jrnl_comp_closure_union(jrnl_comp_transaction_t *t, u32 a, u32 b)
 	}
 }
 
+/* 64-byte units holding bits first..first+count-1. */
+static unsigned long long bits_units(unsigned int first, unsigned int count)
+{
+	unsigned int lo = first / 512, hi = (first + count - 1) / 512;
+
+	if (hi >= 63)
+		return ~0ULL << lo;
+	return ((1ULL << (hi + 1)) - 1) & (~0ULL << lo);
+}
+
 void jrnl_comp_closure_own_units(jrnl_comp_transaction_t *t, struct jrnl_comp_jbd2_owner *o,
 				 unsigned long long units, u32 g)
 {
 	unsigned int i;
 
+	/* Bytes over changed bits: the byte writer and the bit writers commit together. */
+	if (o->bits_any)
+		jrnl_comp_closure_union(t, o->bits_any, g);
+	for (i = 0; i < o->nr; i++)
+		if (bits_units(o->run[i].first, o->run[i].count) & units)
+			jrnl_comp_closure_union(t, o->run[i].grp, g);
 	for (i = 0; i < 64; i++) {
 		if (!(units & (1ULL << i)))
 			continue;
@@ -152,6 +169,14 @@ void jrnl_comp_closure_own_bits(jrnl_comp_transaction_t *t, struct jrnl_comp_jbd
 	if (!g) {
 		o->untracked = true;
 		return;
+	}
+	/* Bits inside bytes another group wrote (e.g. a bitmap it initialized). */
+	{
+		unsigned long long u = bits_units(first, count);
+
+		for (i = 0; i < 64; i++)
+			if ((u & (1ULL << i)) && o->unit[i] && o->unit[i] != g)
+				jrnl_comp_closure_union(t, o->unit[i], g);
 	}
 	if (o->bits_any) {
 		jrnl_comp_closure_union(t, o->bits_any, g);
@@ -533,11 +558,16 @@ int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
 	struct buffer_head *bh;
 	struct timespec64 now;
 	blk_opf_t flags = REQ_OP_WRITE | REQ_SYNC;
-	unsigned int i;
+	unsigned int i, ndata;
 	int reason = 0, err;
 	bool flushed;
 
+	/*
+	 * An external journal would also need j_fs_dev flushed after the data
+	 * (as commit does); the record path is for internal journals only.
+	 */
 	if (!g || !journal->j_subblock_fsync || !journal->j_subblock_granularity ||
+	    journal->j_fs_dev != journal->j_dev ||
 	    !jrnl_comp_jbd2_has_feature_subblock_fsync(journal) ||
 	    !jrnl_comp_jbd2_has_feature_csum3(journal) ||
 	    !jrnl_comp_jbd2_sb_size_valid(journal->j_blocksize) || current->journal_info) {
@@ -578,23 +608,30 @@ int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
 					    JRNL_COMP_JBD2_SB_FSYNC_TYPE);
 		reason = cf_collect(journal, &c);
 	}
+	write_unlock(&journal->j_state_lock);
+
+	/*
+	 * Step 2: the closure's ordered data, before the record. New handles
+	 * stay out until it is written: otherwise a truncate could update the
+	 * size and drop dirty pages the record's mappings point at before they
+	 * reach the disk (T is running, so jrnl_comp_jbd2_journal_begin_
+	 * ordered_truncate() would not write them). Commit-time data
+	 * submission starts no handle, as at commit.
+	 */
+	for (i = 0; !reason && i < c.ninodes; i++) {
+		err = journal->j_submit_inode_data_buffers ?
+			journal->j_submit_inode_data_buffers(c.jinodes[i]) : 0;
+		if (!err && journal->j_finish_inode_data_buffers)
+			err = journal->j_finish_inode_data_buffers(c.jinodes[i]);
+		if (err)
+			reason = CF_SKIP_DATA;
+	}
+	write_lock(&journal->j_state_lock);
 	--journal->j_barrier_count;
 	write_unlock(&journal->j_state_lock);
 	wake_up_all(&journal->j_wait_transaction_locked);
 	if (reason)
 		goto out_inodes;
-
-	/* Step 2: the closure's ordered data, before the record. */
-	for (i = 0; i < c.ninodes; i++) {
-		err = journal->j_submit_inode_data_buffers ?
-			journal->j_submit_inode_data_buffers(c.jinodes[i]) : 0;
-		if (!err && journal->j_finish_inode_data_buffers)
-			err = journal->j_finish_inode_data_buffers(c.jinodes[i]);
-		if (err) {
-			reason = CF_SKIP_DATA;
-			goto out_inodes;
-		}
-	}
 
 	/* Step 3: the record, after every earlier log write is durable. */
 	read_lock(&journal->j_state_lock);
@@ -659,12 +696,13 @@ int jrnl_comp_jbd2_closure_fsync(jrnl_comp_journal_t *journal, u64 rec)
 	mutex_unlock(&journal->j_commit_run_mutex);
 	if (err)
 		jrnl_comp_jbd2_journal_abort(journal, err);
+	ndata = c.ninodes;
 	cf_release_inodes(&c);
 	if (!err) {
 		atomic_long_inc(&cf_stats[CF_RECORDS]);
 		atomic_long_add(jrnl_comp_jbd2_sb_get16(c.container + 16), &cf_stats[CF_RECORD_BYTES]);
 		atomic_long_add(c.sources, &cf_stats[CF_SOURCES]);
-		atomic_long_add(i, &cf_stats[CF_DATA_INODES]);
+		atomic_long_add(ndata, &cf_stats[CF_DATA_INODES]);
 	}
 	goto out_free_err;
 

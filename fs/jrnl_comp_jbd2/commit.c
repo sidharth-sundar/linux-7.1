@@ -357,10 +357,24 @@ static int journal_pack_one(jrnl_comp_transaction_t *t, struct jrnl_comp_journal
 				      JRNL_COMP_JBD2_SB_RECORD_SIZE, JRNL_COMP_JBD2_MAGIC_NUMBER);
 	}
 	if (plan->bit_bytes) {
-		/* The shadow holds the bytes the plan was computed from. */
+		/*
+		 * The shadow holds the bytes the plan was computed from, except
+		 * that an escaped shadow has its first word zeroed: take the
+		 * bits from a copy with the journal magic put back.
+		 */
+		const unsigned char *bits_image = image;
+		unsigned char *copy = NULL;
+
+		if (escaped) {
+			copy = kmalloc(size, GFP_NOFS | __GFP_NOFAIL);
+			memcpy(copy, image, size);
+			jrnl_comp_jbd2_sb_put32(copy, JRNL_COMP_JBD2_MAGIC_NUMBER);
+			bits_image = copy;
+		}
 		if (WARN_ON_ONCE(jrnl_comp_jbd2_sb_append_bits((unsigned char *)packed->b_data,
-				packed->b_size, source->b_blocknr, plan->touched, image)))
+				packed->b_size, source->b_blocknr, plan->touched, bits_image)))
 			err = -EFSCORRUPTED;
+		kfree(copy);
 		j->j_subblock_bit_records++;
 	}
 	kunmap_local(image);

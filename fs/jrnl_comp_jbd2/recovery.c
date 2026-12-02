@@ -49,6 +49,7 @@ struct recovery_info
 
 static int do_one_pass(jrnl_comp_journal_t *journal,
 				struct recovery_info *info, enum passtype pass);
+static void jrnl_comp_jbd2_derive_note(jrnl_comp_journal_t *j, u64 block);
 static int scan_revoke_records(jrnl_comp_journal_t *, enum passtype, struct buffer_head *,
 				jrnl_comp_tid_t, struct recovery_info *);
 
@@ -594,6 +595,9 @@ static __always_inline int jrnl_comp_jbd2_do_replay(jrnl_comp_journal_t *journal
 			mark_buffer_dirty(nbh);
 			BUFFER_TRACE(nbh, "marking uptodate");
 			++info->nr_replays;
+			/* A bitmap image whose derived descriptor was not logged. */
+			if (jrnl_comp_jbd2_has_feature_subblock_derive(journal))
+				jrnl_comp_jbd2_derive_note(journal, blocknr);
 			unlock_buffer(nbh);
 			brelse(obh);
 			brelse(nbh);
@@ -665,14 +669,19 @@ static int jrnl_comp_jbd2_replay_subblocks(jrnl_comp_journal_t *j, struct recove
 		if (!home)
 			return -EIO;
 		lock_buffer(home);
-		if (bits) {
+		if (bits)
 			jrnl_comp_jbd2_sb_apply_bits((unsigned char *)home->b_data,
 					data + pos + JRNL_COMP_JBD2_SB_RECORD_SIZE, length);
-			jrnl_comp_jbd2_derive_note(j, block);
-		} else {
+		else
 			memcpy(home->b_data + offset,
 			       data + pos + JRNL_COMP_JBD2_SB_RECORD_SIZE, length);
-		}
+		/*
+		 * Under derive every replayed block is a candidate: a bitmap may
+		 * have been logged as bytes or a full image while its descriptor
+		 * was left to be recomputed. The filesystem keeps its bitmaps.
+		 */
+		if (jrnl_comp_jbd2_has_feature_subblock_derive(j))
+			jrnl_comp_jbd2_derive_note(j, block);
 		set_buffer_uptodate(home);
 		mark_buffer_dirty(home);
 		unlock_buffer(home);
