@@ -186,6 +186,14 @@ static void journal_submit_subblock(jrnl_comp_transaction_t *t, struct buffer_he
 struct subblock_plan {
 	unsigned long long mask;
 	unsigned int bit_bytes;
+	/*
+	 * Packing only: a block-sized copy of the touched bits, taken under
+	 * b_state_lock with the plan. With version depth 1 a handle of the
+	 * next transaction shares this entry and resets the touched bits when
+	 * it first dirties the buffer; the plan then sees a full image, but a
+	 * reset after planning must not reach the record.
+	 */
+	unsigned char *touched;
 };
 
 /*
@@ -221,6 +229,8 @@ static bool journal_subblock_plan(jrnl_comp_transaction_t *t,
 
 		plan->bit_bytes = jrnl_comp_jbd2_sb_bits_required(entry->b_derive_bits,
 								  image, size);
+		if (plan->touched)
+			memcpy(plan->touched, entry->b_derive_bits, size);
 	}
 	spin_unlock(&jh->b_state_lock);
 	if (mask == ~0ULL || bh->b_size != size)
@@ -273,7 +283,7 @@ static bool journal_subblock_onecommit_fits(jrnl_comp_transaction_t *t)
 		return false;
 	/* Walk the whole circular list: every buffer must go into the container. */
 	do {
-		struct subblock_plan plan;
+		struct subblock_plan plan = { .touched = NULL };
 
 		if (!journal_subblock_plan(t, jh, jh->b_jh_entry[slot], &next, &plan))
 			return false;
@@ -348,7 +358,7 @@ static int journal_pack_one(jrnl_comp_transaction_t *t, struct jrnl_comp_journal
 	if (plan->bit_bytes) {
 		/* The shadow holds the bytes the plan was computed from. */
 		if (WARN_ON_ONCE(jrnl_comp_jbd2_sb_append_bits((unsigned char *)packed->b_data,
-				packed->b_size, source->b_blocknr, entry->b_derive_bits, image)))
+				packed->b_size, source->b_blocknr, plan->touched, image)))
 			err = -EFSCORRUPTED;
 		j->j_subblock_bit_records++;
 	}
@@ -387,6 +397,7 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 	unsigned int size = j->j_blocksize, units = size / 64;
 	int remaining = t->t_nr_buffers, slot = jrnl_comp_jbd2_jrnl_comp_cjfs_slot(t), err = 0;
 	bool deferred = false;
+	unsigned char *touched = NULL;
 	unsigned int type;
 
 	if (!gran)
@@ -395,10 +406,12 @@ static int journal_pack_subblocks(jrnl_comp_transaction_t *t, struct list_head *
 	    !jrnl_comp_jbd2_has_feature_csum3(j) || !jrnl_comp_jbd2_sb_size_valid(size) ||
 	    (t->t_subblock_derive && !jrnl_comp_jbd2_has_feature_subblock_derive(j)))
 		return -EFSCORRUPTED;
+	if (t->t_subblock_derive)
+		touched = kmalloc(size, GFP_NOFS | __GFP_NOFAIL);
 	while (remaining-- && jh && !is_journal_aborted(j)) {
 		struct jrnl_comp_journal_head *next;
 		struct b_jh_entry *entry = jh->b_jh_entry[slot];
-		struct subblock_plan plan;
+		struct subblock_plan plan = { .touched = touched };
 		unsigned int bytes, required = 0, used;
 
 		if (!journal_subblock_plan(t, jh, entry, &next, &plan))
@@ -460,7 +473,7 @@ next:
 		       io->count < ARRAY_SIZE(io->sources)) {
 			struct jrnl_comp_journal_head *next;
 			struct b_jh_entry *entry = jh->b_jh_entry[slot];
-			struct subblock_plan plan;
+			struct subblock_plan plan = { .touched = touched };
 
 			if (journal_subblock_plan(t, jh, entry, &next, &plan) &&
 			    !plan.mask && !plan.bit_bytes) {
@@ -475,6 +488,7 @@ next:
 		*commit = packed;
 	else if (packed)
 		journal_submit_subblock(t, packed);
+	kfree(touched);
 	return err;
 }
 
