@@ -170,6 +170,18 @@ static inline int jrnl_comp_jbd2_sb_test_bit(const unsigned char *image, unsigne
 }
 
 /*
+ * True if the 8 touched-mask bytes at p are all zero: one unaligned 8-byte
+ * load (only compared with zero, so byte order does not matter).
+ */
+static inline int jrnl_comp_jbd2_sb_zero8(const unsigned char *p)
+{
+	unsigned long long w;
+
+	__builtin_memcpy(&w, p, 8);
+	return !w;
+}
+
+/*
  * Bytes a bit record for touched (one bit per image bit, same order) needs,
  * header included, or 0 if no bit is touched. Runs split where the image
  * value changes.
@@ -180,6 +192,15 @@ static inline unsigned int jrnl_comp_jbd2_sb_bits_required(const unsigned char *
 	unsigned int bit, entries = 0, count = 0, value = 0, run = 0;
 
 	for (bit = 0; bit < size * 8; bit++) {
+		/* A zero word is eight zero bytes: the same as eight byte skips. */
+		if (!(bit % 64)) {
+			while (bit + 64 <= size * 8 && jrnl_comp_jbd2_sb_zero8(touched + bit / 8)) {
+				bit += 64;
+				run = 0;
+			}
+			if (bit >= size * 8)
+				break;
+		}
 		if (!(bit % 8) && !touched[bit / 8]) {
 			bit += 7;
 			run = 0;
@@ -228,6 +249,15 @@ static inline int jrnl_comp_jbd2_sb_append_bits(unsigned char *data, unsigned in
 	jrnl_comp_jbd2_sb_put16(data + used + 10, need - JRNL_COMP_JBD2_SB_RECORD_SIZE);
 	pos = used + JRNL_COMP_JBD2_SB_RECORD_SIZE - JRNL_COMP_JBD2_SB_BITS_ENTRY;
 	for (bit = 0; bit < size * 8; bit++) {
+		/* A zero word is eight zero bytes: the same as eight byte skips. */
+		if (!(bit % 64)) {
+			while (bit + 64 <= size * 8 && jrnl_comp_jbd2_sb_zero8(touched + bit / 8)) {
+				bit += 64;
+				run = 0;
+			}
+			if (bit >= size * 8)
+				break;
+		}
 		if (!(bit % 8) && !touched[bit / 8]) {
 			bit += 7;
 			run = 0;
